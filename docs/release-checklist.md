@@ -40,7 +40,8 @@ independently versioned compilers or compression tools.
 The release workflow checks the exact Linux candidates before upload: inventory,
 license and instructions, package name/version/architecture, executable bytes,
 and an unpacked CLI profile lifecycle in a temporary home (`list`, `add`,
-`plan`, `run --dry-run`, `remove --purge`). No system package is installed
+`plan`, `run --dry-run`, moved-binary `wrapper-refresh`, `remove --purge`).
+Refresh must keep the menu ID and profile data. No system package is installed
 and no vendor app or account is opened. This does not replace the physical
 checks below or prove packaging on Windows/macOS.
 

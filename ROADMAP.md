@@ -142,7 +142,10 @@ A release tag requires the CI/schema, canary, real-app E2E, OS artifact, and phy
 - SEP-023: Linux menu files are published only after profile commit, use
   distinct store-bound names, and point to the registered CLI, store, recipes
   and final icon. Removal targets only the recorded identical entry; no
-  legacy menu or another store's entry is overwritten or deleted.
+  legacy menu or another store's entry is overwritten or deleted. Explicit
+  `wrapper-refresh` repairs a moved CLI without changing a verified desktop
+  entry ID, or installs a new owned entry for a legacy profile; data and badges
+  are not rewritten.
 - Existing fixture setup isolates the temporary macOS launcher directory, XDG
   data and APPDATA. Native Windows tests still create and remove test-owned
   HKCU AUMID registration keys. Do not call that a registry sandbox.

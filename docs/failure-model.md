@@ -20,6 +20,8 @@ Every failure maps to one code and one remediation line on stderr. Success print
 | `24` | `PROBE_INCONCLUSIVE` | App crashed before bootstrapping state, wrote zero files to `{profile_dir}`, or timed out before stabilizing |
 | `30` | `PROFILE_LOCKED` | Profile running during `remove --purge` or migration; no destructive delete while PIDs are live |
 | `31` | `PARTIAL_SETUP_ROLLED_BACK` | Shortcut, icon, or `profiles.json` write failed mid-create; all artifacts from that attempt were removed |
+| `32` | `LAUNCHER_UNVERIFIED` | Existing Linux menu did not match its registration; refresh leaves it alone |
+| `33` | `LAUNCHER_REFRESH_PENDING` | Verified Linux menu was replaced, but its ownership update could not be finalized; repeat the explicit refresh |
 
 Codes are part of the public interface: scripts and the tray branch on them, so they are never renumbered. New classes take new codes. `2` is reserved for CLI usage errors.
 

@@ -59,9 +59,19 @@ for kind in tar deb; do
     entry="$(cat "$SEPARATELY_HOME/profiles/cursor/archive-smoke/linux-menu.path")"
     test "$(dirname "$entry")" = "$XDG_DATA_HOME/applications"
     grep -Fx -- 'StartupWMClass=separately-cursor-archive-smoke' "$entry"
-    "$app" remove cursor archive-smoke --purge
+    profile="$SEPARATELY_HOME/profiles/cursor/archive-smoke"
+    printf '%s\n' 'profile-marker' > "$profile/data/receipt"
+    cp -- "$SEPARATELY_HOME/profiles.json" "$HOME/catalog.before"
+    moved="$HOME/separately-moved"
+    mv -- "$app" "$moved"
+    "$moved" wrapper-refresh cursor archive-smoke
+    test "$(cat "$profile/linux-menu.path")" = "$entry"
+    grep -Fx -- "TryExec=$moved" "$entry"
+    grep -Fx -- 'profile-marker' "$profile/data/receipt"
+    cmp -- "$SEPARATELY_HOME/profiles.json" "$HOME/catalog.before"
+    "$moved" remove cursor archive-smoke --purge
     test ! -e "$entry"
     test ! -e "$SEPARATELY_HOME/profiles/cursor/archive-smoke"
   )
 done
-echo 'PASS: Linux tar.gz and deb inventory, version, license, README, executable and profile dry-run match'
+echo 'PASS: Linux tar.gz and deb inventory, version, license, README, executable, dry-run and moved-launcher repair match'

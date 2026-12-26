@@ -63,6 +63,7 @@ fn applications_dir() -> PathBuf {
 
 const MENU_RECEIPT: &str = "linux-menu.path";
 const MENU_COPY: &str = "linux-menu.desktop";
+const MENU_NEXT: &str = "linux-menu.pending";
 
 fn invalid_menu(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
@@ -104,24 +105,40 @@ fn bounded_regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn launcher_path(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> Option<PathBuf> {
-    let base = fs::canonicalize(base).ok()?;
-    let receipt = String::from_utf8(bounded_regular(&dir.join(MENU_RECEIPT), 4096).ok()?).ok()?;
+fn registered_path(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Result<PathBuf> {
+    let base = fs::canonicalize(base)?;
+    let receipt = String::from_utf8(bounded_regular(&dir.join(MENU_RECEIPT), 4096)?)
+        .map_err(|_| invalid_menu("desktop registration path is not UTF-8"))?;
     let path = PathBuf::from(receipt);
     if !path.is_absolute()
-        || path.file_name()?.to_str()? != filename(&base, recipe, profile)
-        || fs::canonicalize(&path).ok()? != path
+        || path.file_name().and_then(|n| n.to_str()) != Some(&filename(&base, recipe, profile))
+        || fs::canonicalize(&path)? != path
     {
-        return None;
+        return Err(invalid_menu(
+            "desktop registration is not the owned menu path",
+        ));
     }
-    let reference = bounded_regular(&dir.join(MENU_COPY), 32768).ok()?;
-    if reference.is_empty() || bounded_regular(&path, 32768).ok()? != reference {
-        return None;
-    }
-    Some(path)
+    Ok(path)
 }
 
-fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Result<PathBuf> {
+fn read_optional(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    match bounded_regular(path, limit) {
+        Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+        Ok(_) => Err(invalid_menu("empty launcher ownership receipt")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn launcher_path(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> Option<PathBuf> {
+    let path = registered_path(base, dir, recipe, profile).ok()?;
+    let reference = read_optional(&dir.join(MENU_COPY), 32768).ok()??;
+    let current = bounded_regular(&path, 32768).ok()?;
+    let next = read_optional(&dir.join(MENU_NEXT), 32768).ok()?;
+    (current == reference || next.as_ref() == Some(&current)).then_some(path)
+}
+
+fn render_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Result<Vec<u8>> {
     let base = fs::canonicalize(base)?;
     let executable = std::env::current_exe()?;
     let metadata = fs::metadata(&executable)?;
@@ -130,10 +147,16 @@ fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Re
             "installed Separately path is not an executable file",
         ));
     }
+    let icon = dir.join("icon.png");
+    if !fs::symlink_metadata(&icon)?.is_file() {
+        return Err(invalid_menu(
+            "desktop registration requires its original profile icon",
+        ));
+    }
     let entry = owned_desktop_entry(
         recipe,
         profile,
-        &fs::canonicalize(dir.join("icon.png"))?,
+        &fs::canonicalize(icon)?,
         &executable,
         &base,
         &std::path::absolute(crate::local_recipes_dir())?,
@@ -141,6 +164,24 @@ fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Re
     if entry.len() > 32768 {
         return Err(invalid_menu("desktop entry is too long"));
     }
+    Ok(entry.into_bytes())
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Result<PathBuf> {
+    let base = fs::canonicalize(base)?;
+    let entry = render_menu(&base, dir, recipe, profile)?;
     let menu = applications_dir();
     fs::create_dir_all(&menu)?;
     let menu = fs::canonicalize(menu)?;
@@ -151,36 +192,110 @@ fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Re
         .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
         .ok_or_else(|| invalid_menu("desktop registration path is not supported"))?;
     let pending = menu.join(format!(".{name}.tmp-{}", std::process::id()));
-    let mut staging = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&pending)?;
+    write_new_file(&pending, &entry)?;
+    let reference = dir.join(MENU_COPY);
+    let receipt = dir.join(MENU_RECEIPT);
     let result = (|| {
-        staging.write_all(entry.as_bytes())?;
-        staging.sync_all()?;
-        fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(MENU_COPY))?
-            .write_all(entry.as_bytes())?;
-        let receipt = dir.join(MENU_RECEIPT);
-        let mut marker = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&receipt)?;
-        let result = marker.write_all(path_text.as_bytes()).and_then(|()| {
-            // Same-directory link creates the complete menu atomically and
-            // cannot overwrite regular files, symlinks, or another store.
-            fs::hard_link(&pending, &path)
-        });
-        if result.is_err() {
-            let _ = fs::remove_file(receipt);
+        write_new_file(&reference, &entry)?;
+        let publish = (|| {
+            write_new_file(&receipt, path_text.as_bytes())?;
+            // Same-directory link creates a complete file atomically and
+            // cannot overwrite a regular file, symlink, or another store.
+            let result = fs::hard_link(&pending, &path);
+            if result.is_err() {
+                let _ = fs::remove_file(&receipt);
+            }
+            result
+        })();
+        if publish.is_err() {
+            let _ = fs::remove_file(&reference);
         }
-        result
+        publish
     })();
     let _ = fs::remove_file(pending);
     result?;
     Ok(path)
+}
+
+pub fn refresh_menu(
+    base: &Path,
+    dir: &Path,
+    recipe: &Recipe,
+    profile: &str,
+) -> Result<PathBuf, Failure> {
+    let receipt = dir.join(MENU_RECEIPT);
+    let reference = dir.join(MENU_COPY);
+    let next = dir.join(MENU_NEXT);
+    let absent = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    };
+    let failure = |error: io::Error| Failure::PartialSetupRolledBack {
+        step: "Linux menu refresh".into(),
+        source: error.to_string(),
+    };
+    if [&receipt, &reference, &next].into_iter().all(|p| absent(p)) {
+        // No registration: introduce a new scoped entry, never adopt the
+        // globally named menu written by older releases.
+        return write_menu(base, dir, recipe, profile).map_err(failure);
+    }
+    let ownership = || Failure::LauncherUnverified {
+        path: receipt.clone(),
+    };
+    let path = registered_path(base, dir, recipe, profile).map_err(|_| ownership())?;
+    let previous = read_optional(&reference, 32768)
+        .map_err(|_| ownership())?
+        .ok_or_else(ownership)?;
+    let current = bounded_regular(&path, 32768).map_err(|_| ownership())?;
+    let finalize = |error: io::Error| Failure::LauncherRefreshPending {
+        path: path.clone(),
+        why: error.to_string(),
+    };
+    if let Some(pending) = read_optional(&next, 32768).map_err(|_| ownership())? {
+        if current == pending {
+            // An earlier refresh published the menu before finalizing its record.
+            fs::rename(&next, &reference).map_err(finalize)?;
+        } else if current == previous {
+            // It stopped before publishing; the old menu is still intact.
+            fs::remove_file(&next).map_err(failure)?;
+        } else {
+            return Err(ownership());
+        }
+    } else if current != previous {
+        return Err(ownership());
+    }
+    let entry = render_menu(base, dir, recipe, profile).map_err(failure)?;
+    if current == entry {
+        return Ok(path);
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(ownership)?;
+    let staged = path.with_file_name(format!(".{name}.refresh-{}", std::process::id()));
+    write_new_file(&staged, &entry).map_err(failure)?;
+    let publish = (|| {
+        // Keep a second expected version while publication is in flight, so
+        // a stopped refresh neither orphans the old menu nor adopts strangers.
+        let staged_next = dir.join(format!(".{MENU_NEXT}.tmp-{}", std::process::id()));
+        write_new_file(&staged_next, &entry).map_err(failure)?;
+        let prepared = fs::hard_link(&staged_next, &next);
+        let _ = fs::remove_file(staged_next);
+        prepared.map_err(failure)?;
+        if registered_path(base, dir, recipe, profile).ok().as_ref() != Some(&path)
+            || bounded_regular(&path, 32768).ok().as_ref() != Some(&current)
+        {
+            let _ = fs::remove_file(&next);
+            return Err(ownership());
+        }
+        if let Err(error) = fs::rename(&staged, &path) {
+            let _ = fs::remove_file(&next);
+            return Err(failure(error));
+        }
+        fs::rename(&next, &reference).map_err(finalize)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(staged);
+    publish.map(|()| path)
 }
 
 pub fn remove_launcher(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) {
@@ -190,6 +305,7 @@ pub fn remove_launcher(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) 
     if fs::remove_file(path).is_ok() {
         let _ = fs::remove_file(dir.join(MENU_RECEIPT));
         let _ = fs::remove_file(dir.join(MENU_COPY));
+        let _ = fs::remove_file(dir.join(MENU_NEXT));
     }
 }
 

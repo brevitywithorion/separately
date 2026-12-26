@@ -56,6 +56,16 @@ pub fn refresh_wrapper(
     host::refresh_wrapper(base, dir, recipe, profile, badge)
 }
 
+#[cfg(target_os = "linux")]
+pub fn refresh_menu(
+    base: &Path,
+    dir: &Path,
+    recipe: &Recipe,
+    profile: &str,
+) -> Result<PathBuf, Failure> {
+    host::refresh_menu(base, dir, recipe, profile)
+}
+
 #[cfg(target_os = "windows")]
 pub fn registered_app_id(
     base: &Path,

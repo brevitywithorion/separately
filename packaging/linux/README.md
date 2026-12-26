@@ -18,7 +18,10 @@ separately run cursor work --dry-run
 separately remove cursor work --purge
 ```
 
-`add` generates the per-profile desktop entry. Optional sandbox mode requires
+`add` generates the per-profile desktop entry. If you move the extracted
+Separately binary, close the app and run `separately wrapper-refresh cursor
+work` from the new binary with the intended store. Do not remove the profile
+to repair its shortcut. Optional sandbox mode requires
 bubblewrap and uses xdg-dbus-proxy for session-bus forwarding. `separately doctor`
 can diagnose missing tools. Launch and taskbar behavior depend on the recipe,
 installed app, and desktop session; package verification does not certify them.

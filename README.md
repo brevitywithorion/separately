@@ -84,9 +84,12 @@ session does not inherit those settings. Two stores may register the same
 profile name without sharing a menu file. `separately plan <app> <profile>
 --json` reports the owned entry as `launcher`, or `null` when it cannot
 verify one. Older menu entries did not record their owner and are left alone.
-If a CLI moves or only a legacy menu entry exists, launch the profile directly
-from the installed CLI and the intended store; do not remove the profile to
-fix a menu entry. Linux window grouping still depends on the target app.
+If the CLI moves, close the app and run `separately wrapper-refresh <app>
+<profile>` from the new executable with the intended store and recipes. A
+verified menu keeps the same desktop entry ID and icon. A legacy profile gets
+a new owned menu; repin it yourself if needed. If ownership cannot be verified,
+nothing is replaced: use `separately run <app> <profile>` directly. Linux
+window grouping still depends on the target app.
 
 ## Recipe format (schema v1)
 

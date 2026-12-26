@@ -82,6 +82,13 @@ pub enum Failure {
         step: String,
         source: String,
     },
+    LauncherUnverified {
+        path: PathBuf,
+    },
+    LauncherRefreshPending {
+        path: PathBuf,
+        why: String,
+    },
 }
 
 impl Failure {
@@ -98,6 +105,8 @@ impl Failure {
             Failure::ProbeInconclusive { .. } => 24,
             Failure::ProfileLocked { .. } => 30,
             Failure::PartialSetupRolledBack { .. } => 31,
+            Failure::LauncherUnverified { .. } => 32,
+            Failure::LauncherRefreshPending { .. } => 33,
         }
     }
 
@@ -115,6 +124,8 @@ impl Failure {
             Failure::ProbeInconclusive { .. } => "PROBE_INCONCLUSIVE",
             Failure::ProfileLocked { .. } => "PROFILE_LOCKED",
             Failure::PartialSetupRolledBack { .. } => "PARTIAL_SETUP_ROLLED_BACK",
+            Failure::LauncherUnverified { .. } => "LAUNCHER_UNVERIFIED",
+            Failure::LauncherRefreshPending { .. } => "LAUNCHER_REFRESH_PENDING",
         }
     }
 
@@ -159,6 +170,10 @@ impl Failure {
             Failure::PartialSetupRolledBack { .. } => {
                 "re-run the command; nothing from the failed attempt was kept".into()
             }
+            Failure::LauncherUnverified { .. } =>
+                "use separately run <app> <profile> in the intended store; do not recreate the profile to repair the shortcut".into(),
+            Failure::LauncherRefreshPending { .. } =>
+                "re-run wrapper-refresh from the intended executable and store to finalize the menu".into(),
         }
     }
 }
@@ -227,6 +242,16 @@ impl fmt::Display for Failure {
             Failure::PartialSetupRolledBack { step, source } => {
                 write!(f, "{step} failed and was rolled back: {source}")
             }
+            Failure::LauncherUnverified { path } => write!(
+                f,
+                "{}: cannot verify the existing menu and its receipt; left unchanged",
+                path.display()
+            ),
+            Failure::LauncherRefreshPending { path, why } => write!(
+                f,
+                "{}: menu installed, ownership update pending ({why})",
+                path.display()
+            ),
         }
     }
 }
@@ -1929,10 +1954,10 @@ pub fn windows_launcher(recipe: &Recipe, profile: &str) -> String {
         recipe.name, profile, recipe.id, profile)
 }
 
-/// Refreshes a registered macOS profile's launcher without recreating the
-/// profile or adopting an unowned pre-registration wrapper.
-#[cfg(target_os = "macos")]
-pub fn refresh_macos_wrapper(base: &Path, app: &str, profile: &str) -> Result<PathBuf, Failure> {
+/// Refreshes a registered desktop launcher without recreating the profile
+/// or adopting an unowned legacy entry.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn refresh_profile_launcher(base: &Path, app: &str, profile: &str) -> Result<PathBuf, Failure> {
     slug_profile(app)?;
     slug_profile(profile)?;
     let missing = || invalid("profile", 0, format!("no profile {app}/{profile}"));
@@ -1943,7 +1968,7 @@ pub fn refresh_macos_wrapper(base: &Path, app: &str, profile: &str) -> Result<Pa
         return Err(missing());
     }
     let _lock = StoreLock::acquire(base)?;
-    let entry = load_store(base)?.remove(&key).ok_or_else(missing)?;
+    let _entry = load_store(base)?.remove(&key).ok_or_else(missing)?;
     let recipe = find_recipe(app)?;
     if recipe.status == Status::Unsupported {
         return Err(Failure::AppUnsupported {
@@ -1969,19 +1994,28 @@ pub fn refresh_macos_wrapper(base: &Path, app: &str, profile: &str) -> Result<Pa
     if !pids.is_empty() {
         return Err(Failure::ProfileLocked { profile: dir, pids });
     }
-    let badge = entry
-        .badge
-        .as_deref()
-        .and_then(badge_colour)
-        .unwrap_or(DEFAULT_BADGE);
-    platform::refresh_wrapper(base, &dir, &recipe, profile, badge)
+    #[cfg(target_os = "macos")]
+    {
+        let badge = _entry
+            .badge
+            .as_deref()
+            .and_then(badge_colour)
+            .unwrap_or(DEFAULT_BADGE);
+        platform::refresh_wrapper(base, &dir, &recipe, profile, badge)
+    }
+    #[cfg(target_os = "linux")]
+    platform::refresh_menu(base, &dir, &recipe, profile)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn refresh_macos_wrapper(_base: &Path, app: &str, _profile: &str) -> Result<PathBuf, Failure> {
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn refresh_profile_launcher(
+    _base: &Path,
+    app: &str,
+    _profile: &str,
+) -> Result<PathBuf, Failure> {
     Err(Failure::AppUnsupported {
         app: app.to_owned(),
-        reason: "wrapper-refresh is only available on macOS".into(),
+        reason: "wrapper-refresh is available on Linux and macOS".into(),
     })
 }
 

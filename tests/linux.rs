@@ -500,7 +500,8 @@ fn gio_launch_uses_installed_cli_even_without_cargo_on_desktop_path() {
 
         // A moved binary must not silently fall back to a same-named command
         // on anyone's desktop PATH or remove the user's existing profile.
-        fs::rename(&executable, install.join("moved-separately")).unwrap();
+        let moved = install.join("moved-separately");
+        fs::rename(&executable, &moved).unwrap();
         fs::remove_file(&recorded).unwrap();
         let fallback = vendor.join("separately");
         fs::write(
@@ -513,6 +514,76 @@ fn gio_launch_uses_installed_cli_even_without_cargo_on_desktop_path() {
         assert!(!result.status.success(), "{result:?}");
         assert!(!recorded.exists());
         assert!(profile.is_dir());
+
+        fs::write(profile.join("existing-settings"), b"preserve exact bytes").unwrap();
+        let catalog = fs::read(store.join("profiles.json")).unwrap();
+        let icon = fs::read(profile.parent().unwrap().join("icon.png")).unwrap();
+        let changed_menu = lab.join("not-the-original-menu");
+        let repair = || {
+            run_copied_binary(
+                &moved,
+                &["wrapper-refresh", "vscode", "work"],
+                &store,
+                &changed_menu,
+            )
+        };
+        let before_repair = fs::read(&entry).unwrap();
+        let result = repair();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(installed_menu(&store, "vscode", "work"), entry);
+        assert!(!changed_menu.exists());
+        assert!(launch().status.success());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = fs::read_to_string(&recorded) {
+                if text.lines().any(|arg| arg == expected) {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "refreshed menu did not open the original data"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read(store.join("profiles.json")).unwrap(), catalog);
+        assert_eq!(
+            fs::read(profile.parent().unwrap().join("icon.png")).unwrap(),
+            icon
+        );
+        assert_eq!(
+            fs::read(profile.join("existing-settings")).unwrap(),
+            b"preserve exact bytes"
+        );
+        assert!(!profile
+            .parent()
+            .unwrap()
+            .join("linux-menu.pending")
+            .exists());
+        let launcher = fs::read(&entry).unwrap();
+        assert!(repair().status.success(), "repeat repair must be harmless");
+        assert_eq!(fs::read(&entry).unwrap(), launcher);
+        let dir = profile.parent().unwrap();
+        let copy = dir.join("linux-menu.desktop");
+        let pending = dir.join("linux-menu.pending");
+        for installed in [&before_repair, &launcher] {
+            // Interrupted on either side of the desktop file rename.
+            fs::write(&entry, installed).unwrap();
+            fs::write(&copy, &before_repair).unwrap();
+            fs::write(&pending, &launcher).unwrap();
+            assert!(
+                repair().status.success(),
+                "interrupted refresh must recover"
+            );
+            assert!(!pending.exists());
+            assert_eq!(fs::read(&entry).unwrap(), launcher);
+            assert_eq!(fs::read(&copy).unwrap(), launcher);
+        }
+
+        fs::write(&entry, b"foreign replacement").unwrap();
+        let refused = repair();
+        assert_eq!(refused.status.code(), Some(32), "{refused:?}");
+        assert_eq!(fs::read(&entry).unwrap(), b"foreign replacement");
         fs::remove_file(fallback).unwrap();
     }
 }
@@ -681,4 +752,70 @@ fn shared_menu_keeps_equal_profiles_in_their_own_stores_and_never_deletes_a_fore
         fs::read(profile_dir(&b, "vscode", "work").join("data/keep")).unwrap(),
         b"profile data"
     );
+}
+
+#[test]
+fn refresh_legacy_menu_preserves_data_and_never_adopts_an_unowned_launcher() {
+    let lab = tmp("desktop-legacy-refresh");
+    let store = lab.join("store");
+    let menus = lab.join("menus");
+    let executable = Path::new(env!("CARGO_BIN_EXE_separately"));
+    let call = |args| run_copied_binary(executable, args, &store, &menus);
+    let refresh = || call(&["wrapper-refresh", "vscode", "work"]);
+    assert_eq!(refresh().status.code(), Some(12));
+    assert!(!store.exists());
+    assert!(call(&["add", "vscode", "work", "--badge", "blue"])
+        .status
+        .success());
+    let dir = profile_dir(&store, "vscode", "work");
+    let entry = installed_menu(&store, "vscode", "work");
+    let old_menu = menus.join("applications/separately-vscode-work.desktop");
+    fs::rename(&entry, &old_menu).unwrap();
+    fs::remove_file(dir.join("linux-menu.path")).unwrap();
+    fs::remove_file(dir.join("linux-menu.desktop")).unwrap();
+    let original_legacy = fs::read(&old_menu).unwrap();
+    let store_bytes = fs::read(store.join("profiles.json")).unwrap();
+    let icon_bytes = fs::read(dir.join("icon.png")).unwrap();
+    let real_data = dir.join("data");
+    let sentinel = real_data.join("account");
+    fs::write(&sentinel, b"private profile data").unwrap();
+
+    let lock_path = store.join("lifecycle-locks/vscode/work");
+    // The profile lifecycle lock file is deliberately retained by add.
+    let active = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    active.try_lock().unwrap();
+    assert_eq!(refresh().status.code(), Some(30));
+    assert!(!entry.exists());
+    drop(active);
+
+    let redirected = lab.join("redirected-data");
+    fs::rename(&real_data, &redirected).unwrap();
+    std::os::unix::fs::symlink(&redirected, &real_data).unwrap();
+    assert_eq!(refresh().status.code(), Some(21));
+    assert_eq!(fs::read(&sentinel).unwrap(), b"private profile data");
+    fs::remove_file(&real_data).unwrap();
+    fs::rename(&redirected, &real_data).unwrap();
+
+    let foreign = lab.join("foreign-menu");
+    fs::write(&foreign, b"another application's bytes").unwrap();
+    std::os::unix::fs::symlink(&foreign, &entry).unwrap();
+    assert_eq!(refresh().status.code(), Some(31));
+    assert_eq!(fs::read_link(&entry).unwrap(), foreign);
+    assert!(!dir.join("linux-menu.path").exists());
+    assert!(!dir.join("linux-menu.desktop").exists());
+    fs::remove_file(&entry).unwrap();
+
+    let installed = refresh();
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(installed_menu(&store, "vscode", "work"), entry);
+    assert!(entry.is_file());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"private profile data");
+    assert_eq!(fs::read(store.join("profiles.json")).unwrap(), store_bytes);
+    assert_eq!(fs::read(dir.join("icon.png")).unwrap(), icon_bytes);
+    assert_eq!(fs::read(&old_menu).unwrap(), original_legacy);
+    assert_eq!(fs::read(&foreign).unwrap(), b"another application's bytes");
 }

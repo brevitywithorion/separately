@@ -53,14 +53,14 @@ fn link_dir(target: &Path, link: &Path) {
 #[cfg(not(any(unix, windows)))]
 fn link_dir(_target: &Path, _link: &Path) {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 #[test]
-fn wrapper_refresh_is_explicitly_macos_only_and_never_creates_a_store() {
-    let h = home("wrapper-only-macos");
+fn wrapper_refresh_is_unsupported_on_windows_and_does_not_create_a_store() {
+    let h = home("wrapper-linux-macos");
     let absent = h.join("not-a-store");
     let result = call(&absent, &["wrapper-refresh", "cursor", "alpha"]);
     assert_eq!(code(&result), 20, "{}", stderr(&result));
-    assert!(stderr(&result).contains("only available on macOS"));
+    assert!(stderr(&result).contains("available on Linux and macOS"));
     assert!(
         !absent.exists(),
         "unsupported command touched the profile store"
