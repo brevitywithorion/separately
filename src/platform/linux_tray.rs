@@ -745,10 +745,38 @@ struct MenuEntry {
     quit: bool,
 }
 
+// D-Bus click events carry an item ID, not the layout revision. Keep IDs
+// through presentation-only changes, but never give a retired ID a new job.
+fn same_dispatch(left: &TrayMenu, right: &TrayMenu) -> bool {
+    left.items.len() == right.items.len()
+        && left
+            .items
+            .iter()
+            .zip(&right.items)
+            .all(|(left, right)| match (left, right) {
+                (TrayMenuItem::Header(_), TrayMenuItem::Header(_))
+                | (TrayMenuItem::Separator, TrayMenuItem::Separator) => true,
+                (
+                    TrayMenuItem::Action {
+                        action: a,
+                        enabled: ae,
+                        ..
+                    },
+                    TrayMenuItem::Action {
+                        action: b,
+                        enabled: be,
+                        ..
+                    },
+                ) => a == b && ae == be,
+                _ => false,
+            })
+}
+
 struct TrayState {
     base: PathBuf,
     menu: Option<TrayMenu>,
     revision: u32,
+    next_entry_id: i32,
     entries: Vec<MenuEntry>,
     actions: Vec<TrayAction>,
 }
@@ -759,12 +787,13 @@ impl TrayState {
             base: base.to_path_buf(),
             menu: None,
             revision: 0,
+            next_entry_id: 1,
             entries: Vec::new(),
             actions: Vec::new(),
         }
     }
 
-    fn rebuild(&mut self) -> Option<u32> {
+    fn rebuild(&mut self) -> Result<Option<u32>, Failure> {
         let next = match tray_menu(&self.base) {
             Ok(menu) => menu,
             Err(failure) => TrayMenu {
@@ -772,13 +801,32 @@ impl TrayState {
             },
         };
         if self.menu.as_ref() == Some(&next) {
-            return None;
+            return Ok(None);
         }
-        self.menu = Some(next.clone());
+        let preserved = self
+            .menu
+            .as_ref()
+            .filter(|previous| same_dispatch(previous, &next))
+            .and_then(|_| self.entries.first())
+            .map(|entry| entry.id);
+        let mut next_id = if let Some(first) = preserved {
+            first
+        } else {
+            let first = self.next_entry_id;
+            // Reserve the whole range before publishing; never wrap across an
+            // ID retained by a client that is still displaying an old menu.
+            self.next_entry_id = i32::try_from(next.items.len())
+                .ok()
+                .and_then(|count| count.checked_add(2)) // separator and Quit
+                .and_then(|count| first.checked_add(count))
+                .ok_or_else(|| {
+                    env_fail("D-Bus tray menu item IDs exhausted", "restart the tray")
+                })?;
+            first
+        };
         self.entries.clear();
         self.actions.clear();
         self.revision = self.revision.wrapping_add(1).max(1);
-        let mut next_id = 1i32;
         for item in &next.items {
             match item {
                 TrayMenuItem::Header(label) => {
@@ -790,7 +838,7 @@ impl TrayState {
                         action_index: None,
                         quit: false,
                     });
-                    next_id = next_id.saturating_add(1);
+                    next_id += 1;
                 }
                 TrayMenuItem::Separator => {
                     self.entries.push(MenuEntry {
@@ -801,7 +849,7 @@ impl TrayState {
                         action_index: None,
                         quit: false,
                     });
-                    next_id = next_id.saturating_add(1);
+                    next_id += 1;
                 }
                 TrayMenuItem::Action {
                     label,
@@ -818,7 +866,7 @@ impl TrayState {
                         action_index: Some(action_index),
                         quit: false,
                     });
-                    next_id = next_id.saturating_add(1);
+                    next_id += 1;
                 }
             }
         }
@@ -830,7 +878,7 @@ impl TrayState {
             action_index: None,
             quit: false,
         });
-        next_id = next_id.saturating_add(1);
+        next_id += 1;
         self.entries.push(MenuEntry {
             id: next_id,
             label: "Quit Separately".into(),
@@ -839,7 +887,8 @@ impl TrayState {
             action_index: None,
             quit: true,
         });
-        Some(self.revision)
+        self.menu = Some(next);
+        Ok(Some(self.revision))
     }
 
     fn entry(&self, id: i32) -> Option<&MenuEntry> {
@@ -1550,7 +1599,7 @@ fn handle_menu_call(
 
 pub fn run(base: &Path) -> Result<(), Failure> {
     let mut state = TrayState::new(base);
-    let _ = state.rebuild();
+    state.rebuild()?;
     let mut bus = Bus::connect()?;
     let service_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     let mut name_body = Encoder::new();
@@ -1646,7 +1695,7 @@ pub fn run(base: &Path) -> Result<(), Failure> {
         while let Ok(result) = action_rx.try_recv() {
             let _ = result;
         }
-        if let Some(revision) = state.rebuild() {
+        if let Some(revision) = state.rebuild()? {
             let mut body = Encoder::new();
             body.u32(revision);
             body.i32(0);
@@ -1752,7 +1801,7 @@ mod tests {
             std::process::id()
         ));
         let mut state = TrayState::new(&base);
-        assert_eq!(state.rebuild(), Some(1));
+        assert_eq!(state.rebuild().unwrap(), Some(1));
         state
     }
 
@@ -1809,6 +1858,136 @@ mod tests {
         let mut dec = reply.decoder();
         assert_eq!(dec.signature().unwrap(), "u");
         assert_eq!(dec.u32().unwrap(), 3);
+    }
+
+    #[test]
+    fn stale_tray_event_cannot_purge_a_different_profile_after_refresh() {
+        let mut state = empty_state("stale-purge");
+        std::fs::create_dir(&state.base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(state.base.clone());
+        let mut catalog = std::collections::BTreeMap::new();
+        let mut register = |base: &Path, profile: &str| {
+            let data = crate::profile_dir(base, "vscode", profile).join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let note = data.join("note.txt");
+            std::fs::write(&note, profile).unwrap();
+            catalog.insert(
+                ("vscode".into(), profile.into()),
+                crate::Entry {
+                    app: "vscode".into(),
+                    profile: profile.into(),
+                    badge: None,
+                    proxy: None,
+                    links: Default::default(),
+                    link_mode: None,
+                    oauth_acknowledged: false,
+                    status: crate::Status::Tested,
+                },
+            );
+            crate::save_store(base, &catalog).unwrap();
+            note
+        };
+        let beta_note = register(&state.base, "beta");
+        // D-Bus clients see the tray layout before another process adds alpha.
+        assert!(state.rebuild().unwrap().is_some());
+        let purge_id = |state: &TrayState, profile: &str| {
+            let suffix = format!("({profile})");
+            state
+                .entries
+                .iter()
+                .find(|entry| entry.label.starts_with("Purge ") && entry.label.ends_with(&suffix))
+                .unwrap()
+                .id
+        };
+        let old_beta = purge_id(&state, "beta");
+        let mut layout = Encoder::new();
+        layout.i32(0);
+        layout.i32(-1);
+        layout.array(4, |_| {});
+        let (layout, _) = invoke(
+            "GetLayout",
+            MENU_IFACE,
+            MENU_PATH,
+            "iias",
+            layout.into_vec(),
+            &state,
+        );
+        assert!(body_contains(
+            &layout.body,
+            state.entry(old_beta).unwrap().label.as_bytes()
+        ));
+        let alpha_note = register(&state.base, "alpha");
+        assert!(state.rebuild().unwrap().is_some());
+
+        let click = |state: &TrayState, id| {
+            let mut body = Encoder::new();
+            body.i32(id);
+            body.string("clicked");
+            body.variant("i", 4, |v| v.i32(0));
+            body.u32(0);
+            let call = Message::call(
+                4,
+                MENU_PATH,
+                MENU_IFACE,
+                "Event",
+                None,
+                "isvu",
+                body.into_vec(),
+            );
+            let wire = encode_message(&call);
+            let decoded = read_message(&mut io::Cursor::new(wire)).unwrap().unwrap();
+            let (reply, outcome) = handle_call(&decoded, state, 5);
+            assert_eq!(reply.kind, 2);
+            outcome
+        };
+        let stale = click(&state, old_beta);
+        if let Outcome::Execute(ref action) = stale {
+            // This only touches the fixture's two synthetic profiles. This is
+            // the same core call the Linux tray would have made to purge it.
+            execute_tray_action(&state.base, action).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&alpha_note).ok().as_deref(),
+            Some(b"alpha".as_slice()),
+            "the stale beta click purged the separate alpha profile"
+        );
+        assert!(matches!(stale, Outcome::None));
+        assert_eq!(std::fs::read(&beta_note).unwrap(), b"beta");
+
+        let current_beta = purge_id(&state, "beta");
+        std::fs::write(&beta_note, b"beta has new local data").unwrap();
+        assert!(state.rebuild().unwrap().is_some());
+        assert_eq!(
+            purge_id(&state, "beta"),
+            current_beta,
+            "a disk usage label change alone must not invalidate what's clickable"
+        );
+        assert!(matches!(
+            click(&state, current_beta),
+            Outcome::Execute(TrayAction::Purge { .. })
+        ));
+        crate::lock_profile(&state.base, "vscode", "beta", std::process::id()).unwrap();
+        assert!(state.rebuild().unwrap().is_some());
+        let disabled_beta = purge_id(&state, "beta");
+        assert!(matches!(click(&state, current_beta), Outcome::None));
+        assert!(matches!(click(&state, disabled_beta), Outcome::None));
+        crate::unlock_profile(&state.base, "vscode", "beta").unwrap();
+        assert!(state.rebuild().unwrap().is_some());
+        assert!(matches!(click(&state, current_beta), Outcome::None));
+        let Outcome::Execute(action @ TrayAction::Purge { .. }) =
+            click(&state, purge_id(&state, "beta"))
+        else {
+            panic!("a freshly shown, stopped beta should be actionable");
+        };
+        execute_tray_action(&state.base, &action).unwrap();
+        assert!(!beta_note.exists());
+        assert_eq!(std::fs::read(&alpha_note).unwrap(), b"alpha");
     }
 
     #[test]
