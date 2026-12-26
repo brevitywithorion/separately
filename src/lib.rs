@@ -3,7 +3,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+
+mod store_lock;
+use store_lock::StoreLock;
 
 mod badge;
 mod docs;
@@ -1155,11 +1157,13 @@ pub fn save_store(base: &Path, entries: &BTreeMap<(String, String), Entry>) -> R
         step: "store".into(),
         source: e.to_string(),
     })?;
-    let tmp = base.join(format!("profiles.json.tmp-{}", std::process::id()));
-    fs::write(&tmp, store_json(entries)).map_err(|e| Failure::PartialSetupRolledBack {
-        step: "store".into(),
-        source: e.to_string(),
-    })?;
+    let tmp =
+        store_lock::stage_file(base, "profiles", store_json(entries).as_bytes()).map_err(|e| {
+            Failure::PartialSetupRolledBack {
+                step: "store".into(),
+                source: e.to_string(),
+            }
+        })?;
     if let Err(e) = fs::rename(&tmp, store_path(base)) {
         let _ = fs::remove_file(&tmp);
         return Err(Failure::PartialSetupRolledBack {
@@ -1332,65 +1336,6 @@ pub fn locked_pids(base: &Path, app: &str, profile: &str) -> Vec<u32> {
     pids.sort_unstable();
     pids.dedup();
     pids
-}
-
-struct StoreLock {
-    path: PathBuf,
-}
-
-impl StoreLock {
-    fn acquire(base: &Path) -> Result<StoreLock, Failure> {
-        fs::create_dir_all(base).map_err(|e| Failure::PartialSetupRolledBack {
-            step: "store".into(),
-            source: e.to_string(),
-        })?;
-        let path = base.join("store.lock");
-        let pid = std::process::id();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            // The lock is only ever taken with create_new, including when a
-            // stale lock was just removed, so exactly one process wins.
-            let opened = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path);
-            match opened {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{pid}");
-                    return Ok(StoreLock { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let held = fs::read_to_string(&path)
-                        .map(|t| parse_pids(&t))
-                        .unwrap_or_default();
-                    if held.is_empty() || !held.iter().any(|p| *p != pid && pid_alive(*p)) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(Failure::ProfileLocked {
-                            profile: path,
-                            pids: held,
-                        });
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => {
-                    return Err(Failure::PartialSetupRolledBack {
-                        step: "store".into(),
-                        source: e.to_string(),
-                    });
-                }
-            }
-        }
-    }
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 fn slug_profile(s: &str) -> Result<(), Failure> {

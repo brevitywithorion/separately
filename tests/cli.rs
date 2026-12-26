@@ -68,6 +68,61 @@ fn wrapper_refresh_is_unsupported_on_windows_and_does_not_create_a_store() {
 }
 
 #[test]
+fn concurrent_native_cli_writers_keep_all_catalog_updates() {
+    let base = home("parallel-catalog");
+    let add = (0..8)
+        .map(|index| {
+            let name = format!("catalog-{index}");
+            let store = base.clone();
+            std::thread::spawn(move || {
+                let result = call(&store, &["add", "cursor", &name]);
+                assert_eq!(code(&result), 0, "{name}: {}", stderr(&result));
+            })
+        })
+        .collect::<Vec<_>>();
+    for process in add {
+        process.join().unwrap();
+    }
+    let catalog = separately::load_store(&base).unwrap();
+    assert_eq!(catalog.len(), 8);
+    let mut change = vec![];
+    for index in [0, 2, 4, 6, 8, 9, 10, 11] {
+        let name = format!("catalog-{index}");
+        let store = base.clone();
+        change.push(std::thread::spawn(move || {
+            let result = if index < 8 {
+                call(&store, &["remove", "cursor", &name, "--purge"])
+            } else {
+                call(&store, &["add", "cursor", &name])
+            };
+            assert_eq!(code(&result), 0, "{name}: {}", stderr(&result));
+        }));
+    }
+    for process in change {
+        process.join().unwrap();
+    }
+    let catalog = separately::load_store(&base).unwrap();
+    assert_eq!(catalog.len(), 8);
+    for index in 0..12 {
+        let profile = format!("catalog-{index}");
+        let retained = index >= 8 || index % 2 == 1;
+        let key = ("cursor".into(), profile.clone());
+        assert_eq!(catalog.contains_key(&key), retained, "{profile}");
+        assert_eq!(
+            base.join("profiles/cursor").join(profile).is_dir(),
+            retained
+        );
+    }
+    assert!(base.join("store.lease").is_file());
+    assert!(!base.join("store.lock").exists());
+    for (_, name) in catalog.keys() {
+        let removed = call(&base, &["remove", "cursor", name, "--purge"]);
+        assert_eq!(code(&removed), 0, "{name}: {}", stderr(&removed));
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn readding_unregistered_profile_preserves_retained_data_and_store() {
     let h = home("retained-profile-no-overwrite");
     let name = format!("retained-{}", std::process::id());
