@@ -56,7 +56,8 @@ for kind in tar deb; do
     "$app" run cursor archive-smoke --dry-run --json > "$HOME/dry-run.json"
     cmp -- "$HOME/plan.json" "$HOME/dry-run.json"
     grep -Fq -- '--user-data-dir=' "$HOME/plan.json"
-    entry="$XDG_DATA_HOME/applications/separately-cursor-archive-smoke.desktop"
+    entry="$(cat "$SEPARATELY_HOME/profiles/cursor/archive-smoke/linux-menu.path")"
+    test "$(dirname "$entry")" = "$XDG_DATA_HOME/applications"
     grep -Fx -- 'StartupWMClass=separately-cursor-archive-smoke' "$entry"
     "$app" remove cursor archive-smoke --purge
     test ! -e "$entry"

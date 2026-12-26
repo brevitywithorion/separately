@@ -134,6 +134,10 @@ A release tag requires the CI/schema, canary, real-app E2E, OS artifact, and phy
   data eligible for deletion by `add`. Portable CLI regressions cover existing
   data and a dangling link; reuse of the same name requires moving the old data
   or choosing a new profile name. No automatic reattachment of old account data.
+- SEP-023: Linux menu files are published only after profile commit, use
+  distinct store-bound names, and point to the registered CLI, store, recipes
+  and final icon. Removal targets only the recorded identical entry; no
+  legacy menu or another store's entry is overwritten or deleted.
 - Existing fixture setup isolates the temporary macOS launcher directory, XDG
   data and APPDATA. Native Windows tests still create and remove test-owned
   HKCU AUMID registration keys. Do not call that a registry sandbox.
@@ -170,7 +174,7 @@ Milestone 0 (`v0.0.1`) is closed: SEP-001 through SEP-005 are implemented and co
 | Linux preflight (SEP-020) | `doctor` probes `bwrap`, `xdg-dbus-proxy` and `bwrap --ro-bind / / -- /bin/true`; a missing tool or restricted user namespaces is exit `11`, and `--sandbox` runs the same probe and fails closed before launching |
 | Linux isolation (SEP-021) | `bwrap`: read-only `/`, then `--tmpfs` masks for `/home`, `/root`, `/tmp`, `/run`, plus `--dev`, `--proc`, `--die-with-parent`, `--new-session`; a profile fake `$HOME` with matching `HOME`/`XDG_*` vars; Wayland/X11/dri binds only when present; golden argv test and a real `ENOENT` probe against a host path |
 | D-Bus proxy (SEP-022) | `xdg-dbus-proxy --filter --talk` for the desktop portals and notifications, started before the sandbox, readiness by socket connect, torn down and removed with the child |
-| `.desktop` launcher (SEP-023) | `~/.local/share/applications/separately-<app>-<profile>.desktop` with a unique `StartupWMClass` and `--class=` for Chromium recipes (hints only: Electron derives WM_CLASS from its app name and ignores `--class`, so stock VS Code keeps a shared `code` class and Electron recipes share one dock icon), a badged `.png` icon, written inside `add` and removed by `remove`; `desktop-file-validate` in CI; the entry's `TryExec`/`Exec` record the installing CLI's absolute executable path (through a fixed POSIX dispatcher when it contains `%` or `=`), and `tests/linux.rs` launches it through real `gio` with Cargo off the desktop `PATH` and asserts a moved binary fails closed instead of falling back to a same-named command |
+| `.desktop` launcher (SEP-023) | Store-specific registered menu file with a badged PNG at the final data path. Real GIO launches two equal profile names from separate stores even under the wrong ambient store, and verifies a moved CLI fails closed; removal preserves other stores and legacy/altered files. The `StartupWMClass` hint is still app-dependent, so this does not certify distinct Linux taskbar icons. |
 | Auth denylist (SEP-030) | `separately link` / `unlink`: auth and session paths (`cookies`, `local storage`, `session storage`, `indexeddb`, `login data`, `web data`, `network`, `keychain`, `keyring`, `tokens`, `credentials`, `*.ldb`, plus recipe `sensitive_paths`) fail with `21` unless `--unsafe-allow-auth`; traversal (`..`, absolute, drive-prefixed, symlink out of the source root) is `21` and never bypassed; `--replace` avoids silent clobbering; Windows falls back to hardlinks when symlinks are not permitted and records `link_mode` in `profiles.json` |
 | Diff inspector (SEP-031) | `separately diff <app> <profile> [--json]` classifies linked / identical / diverged / missing_in_profile / missing_in_source / broken_link from SHA-256 and size only — file contents are never printed |
 | OAuth guardrails (SEP-032) | `oauth_scheme` per recipe; `plan --json` carries `oauth_guidance`; the first `run` of a browser-URI recipe warns with the scheme and any other running profile, and `ack-oauth` / `--ack-oauth` / `--no-oauth-warn` control the warning |

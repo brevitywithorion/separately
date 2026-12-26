@@ -38,8 +38,8 @@ pub fn resolve(recipe: &Recipe) -> (Option<PathBuf>, Vec<PathBuf>) {
     host::resolve(recipe)
 }
 
-/// Where the macOS wrapper `.app` for this profile lives.
-#[cfg(target_os = "macos")]
+/// Where the verified Linux desktop entry or macOS bundle is registered.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn launcher_path(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> Option<PathBuf> {
     host::launcher_path(base, dir, recipe, profile)
 }
@@ -55,7 +55,7 @@ pub fn refresh_wrapper(
     host::refresh_wrapper(base, dir, recipe, profile, badge)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 pub fn write_launcher(
     dir: &Path,
     recipe: &Recipe,
@@ -66,22 +66,22 @@ pub fn write_launcher(
 }
 
 pub fn remove_launcher(_base: &Path, dir: &Path, recipe: &Recipe, profile: &str) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     host::remove_launcher(_base, dir, recipe, profile);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     host::remove_launcher(dir, recipe, profile);
 }
 
-/// Post-commit registration (an AppUserModelId key on Windows).
+/// Publish the post-commit desktop launcher or Windows AppUserModelId.
 pub fn after_commit(
     _base: &Path,
     dir: &Path,
     recipe: &Recipe,
     profile: &str,
 ) -> Result<(), Failure> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     return host::after_commit(_base, dir, recipe, profile);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     host::after_commit(dir, recipe, profile)
 }
 

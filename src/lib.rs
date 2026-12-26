@@ -1834,6 +1834,28 @@ pub fn desktop_entry(
     icon: &Path,
     executable: &Path,
 ) -> std::io::Result<String> {
+    render_desktop_entry(recipe, profile, icon, executable, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn owned_desktop_entry(
+    recipe: &Recipe,
+    profile: &str,
+    icon: &Path,
+    executable: &Path,
+    store: &Path,
+    recipes: &Path,
+) -> std::io::Result<String> {
+    render_desktop_entry(recipe, profile, icon, executable, Some((store, recipes)))
+}
+
+fn render_desktop_entry(
+    recipe: &Recipe,
+    profile: &str,
+    icon: &Path,
+    executable: &Path,
+    roots: Option<(&Path, &Path)>,
+) -> std::io::Result<String> {
     let binary = executable
         .to_str()
         .filter(|path| executable.is_absolute() && !path.chars().any(char::is_control))
@@ -1847,7 +1869,25 @@ pub fn desktop_entry(
     // GIO checks argv[0] before field expansion, and the Exec spec forbids '='
     // in argv[0]. For those cases use a fixed dispatcher and pass the binary
     // as data, never as part of shell source. TryExec checks the real path.
-    let command = if binary.contains(['%', '=']) {
+    let command = if let Some((store, recipes)) = roots {
+        let path_arg = |p: &Path| {
+            p.to_str()
+                .filter(|text| p.is_absolute() && !text.chars().any(char::is_control))
+                .map(desktop_exec_argument)
+                .ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "desktop store and recipe roots must be absolute UTF-8 without control characters",
+                ))
+        };
+        let script = desktop_exec_argument(
+            r#"export SEPARATELY_HOME="$1" SEPARATELY_RECIPES_DIR="$2"; shift 2; exec "$@""#,
+        );
+        format!(
+            "/bin/sh -c {script} separately-launcher {} {} {argument}",
+            path_arg(store)?,
+            path_arg(recipes)?,
+        )
+    } else if binary.contains(['%', '=']) {
         format!(
             "/bin/sh -c {} separately-launcher {argument}",
             desktop_exec_argument(r#"exec "$@""#)
@@ -1862,7 +1902,7 @@ pub fn desktop_entry(
     };
     Ok(format!(
         "[Desktop Entry]\nType=Application\nName={} ({})\nTryExec={}\nExec={command} run {} {}{}\nIcon={}\nStartupWMClass=separately-{}-{}\nCategories=Utility;\n",
-        recipe.name,
+        desktop_value(&recipe.name),
         profile,
         desktop_value(binary),
         recipe.id,
@@ -1958,18 +1998,18 @@ pub fn write_launcher(
             source: e.to_string(),
         }
     })?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let _ = path;
         platform::after_commit(base, &dir, recipe, profile)?;
         platform::launcher_path(base, &dir, recipe, profile).ok_or_else(|| {
             Failure::PartialSetupRolledBack {
-                step: "read macOS wrapper registration".into(),
-                source: "wrapper receipt is missing".into(),
+                step: "read launcher registration".into(),
+                source: "launcher registration is missing".into(),
             }
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     Ok(path)
 }
 
@@ -1992,7 +2032,14 @@ fn write_launcher_into(
         fs::write(&icns, badged_icns(rgb))?;
         Ok(icns)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = profile;
+        let png = dir.join("icon.png");
+        fs::write(&png, badged_png(rgb, 128))?;
+        Ok(png)
+    }
+    #[cfg(target_os = "windows")]
     platform::write_launcher(dir, recipe, profile, &ico)
 }
 
@@ -2228,15 +2275,20 @@ pub fn plan_json(
         .iter()
         .map(|(k, v)| format!("[\"{}\",\"{}\"]", json_escape(k), json_escape(v)))
         .collect();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let wrapper = {
         let dir = profile_dir(base, &recipe.id, profile);
+        let field = if cfg!(target_os = "macos") {
+            "wrapper"
+        } else {
+            "launcher"
+        };
         match platform::launcher_path(base, &dir, recipe, profile) {
-            Some(path) => format!(",\"wrapper\":\"{}\"", json_escape(&path.to_string_lossy())),
-            None => ",\"wrapper\":null".to_owned(),
+            Some(path) => format!(",\"{field}\":\"{}\"", json_escape(&path.to_string_lossy())),
+            None => format!(",\"{field}\":null"),
         }
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     let wrapper = String::new();
     Ok(format!(
         "{{\"app\":\"{}\",\"args\":[{}],\"binary\":\"{}\",\"data_dir\":\"{}\",\"env\":[{}],\"isolation_mode\":\"{}\",\"oauth_guidance\":\"{}\",\"oauth_mode\":\"{}\",\"profile\":\"{}\"{}}}\n",

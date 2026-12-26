@@ -83,6 +83,12 @@ Since SEP-001/SEP-002/SEP-003:
 - `run` refuses a missing binary with `10` (listing the paths it checked, `--binary-path` overrides), the sandbox without Linux with `11`, `--stamp-windows` without Windows with `11`, and holds the profile `lock` for the child's lifetime. `run --sandbox` on Linux fails closed with `11` when the `bwrap`/`xdg-dbus-proxy` preflight fails.
 - `add` registers the Windows AppUserModelId key after commit and rolls the profile dir and store back with `31` if it cannot; `remove` deletes it. `resolve_executable` refuses a macOS bundle that carries `Contents/_MASReceipt/receipt` with `20` (including a `--binary-path` override), because its container ignores an isolated data dir. VS Code starts are refused with `11` when `VSCODE_PORTABLE`, `VSCODE_APPDATA`, or `VSCODE_DEV` is set, or when a portable-mode `data`/`code-portable-data` marker exists beside the resolved executable; the refusal leaves portable data untouched.
 
+On Linux, an occupied desktop entry or a filesystem that cannot atomically
+publish the entry returns `31`; the new profile and catalog entry are rolled
+back. `remove` deletes only the recorded menu file when it still matches the
+profile's copy. A legacy or edited menu entry has no matching registration
+and is never removed automatically.
+
 On macOS, `add` rolls back the profile and store with `31` when a wrapper
 cannot be published after the profile is committed. It does not overwrite an
 occupied bundle location. Removal cleans up only a bundle whose saved

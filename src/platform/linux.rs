@@ -1,5 +1,6 @@
-use crate::{desktop_entry, Failure, Recipe};
+use crate::{owned_desktop_entry, Failure, Recipe};
 use std::fs;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -60,50 +61,150 @@ fn applications_dir() -> PathBuf {
     base.join("applications")
 }
 
-pub fn launcher_path(_dir: &Path, recipe: &Recipe, profile: &str) -> PathBuf {
-    applications_dir().join(format!("separately-{}-{}.desktop", recipe.id, profile))
+const MENU_RECEIPT: &str = "linux-menu.path";
+const MENU_COPY: &str = "linux-menu.desktop";
+
+fn invalid_menu(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-fn profile_copy(dir: &Path, recipe: &Recipe, profile: &str) -> PathBuf {
-    dir.join(format!("separately-{}-{}.desktop", recipe.id, profile))
+fn filename(base: &Path, recipe: &Recipe, profile: &str) -> String {
+    // The digest avoids ordinary filename collisions; it is not an
+    // ownership proof. Never overwrite, and compare the complete copy
+    // (including the canonical store) before removing a menu item.
+    let tag = base
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .copied()
+        .chain([0])
+        .chain(recipe.id.bytes())
+        .chain([0])
+        .chain(profile.bytes())
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    let app: String = recipe.id.chars().take(32).collect();
+    let profile: String = profile.chars().take(32).collect();
+    format!("com.smresponsibilities.separately.{app}-{profile}-{tag:016x}.desktop")
 }
 
-pub fn write_launcher(
-    dir: &Path,
-    recipe: &Recipe,
-    profile: &str,
-    icon: &Path,
-) -> std::io::Result<PathBuf> {
+fn bounded_regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(invalid_menu("expected a bounded regular launcher file"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid_menu("launcher file changed while reading"));
+    }
+    Ok(bytes)
+}
+
+pub fn launcher_path(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> Option<PathBuf> {
+    let base = fs::canonicalize(base).ok()?;
+    let receipt = String::from_utf8(bounded_regular(&dir.join(MENU_RECEIPT), 4096).ok()?).ok()?;
+    let path = PathBuf::from(receipt);
+    if !path.is_absolute()
+        || path.file_name()?.to_str()? != filename(&base, recipe, profile)
+        || fs::canonicalize(&path).ok()? != path
+    {
+        return None;
+    }
+    let reference = bounded_regular(&dir.join(MENU_COPY), 32768).ok()?;
+    if reference.is_empty() || bounded_regular(&path, 32768).ok()? != reference {
+        return None;
+    }
+    Some(path)
+}
+
+fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Result<PathBuf> {
+    let base = fs::canonicalize(base)?;
     let executable = std::env::current_exe()?;
-    let metadata = fs::metadata(&executable).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("installed Separately executable is missing or unreadable: {error}"),
-        )
-    })?;
+    let metadata = fs::metadata(&executable)?;
     if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(invalid_menu(
             "installed Separately path is not an executable file",
         ));
     }
-    let entry = desktop_entry(recipe, profile, icon, &executable)?;
-    fs::write(profile_copy(dir, recipe, profile), &entry)?;
-    let installed = launcher_path(dir, recipe, profile);
-    if let Some(parent) = installed.parent() {
-        fs::create_dir_all(parent)?;
+    let entry = owned_desktop_entry(
+        recipe,
+        profile,
+        &fs::canonicalize(dir.join("icon.png"))?,
+        &executable,
+        &base,
+        &std::path::absolute(crate::local_recipes_dir())?,
+    )?;
+    if entry.len() > 32768 {
+        return Err(invalid_menu("desktop entry is too long"));
     }
-    fs::write(&installed, entry)?;
-    Ok(installed)
+    let menu = applications_dir();
+    fs::create_dir_all(&menu)?;
+    let menu = fs::canonicalize(menu)?;
+    let name = filename(&base, recipe, profile);
+    let path = menu.join(&name);
+    let path_text = path
+        .to_str()
+        .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+        .ok_or_else(|| invalid_menu("desktop registration path is not supported"))?;
+    let pending = menu.join(format!(".{name}.tmp-{}", std::process::id()));
+    let mut staging = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&pending)?;
+    let result = (|| {
+        staging.write_all(entry.as_bytes())?;
+        staging.sync_all()?;
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(MENU_COPY))?
+            .write_all(entry.as_bytes())?;
+        let receipt = dir.join(MENU_RECEIPT);
+        let mut marker = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&receipt)?;
+        let result = marker.write_all(path_text.as_bytes()).and_then(|()| {
+            // Same-directory link creates the complete menu atomically and
+            // cannot overwrite regular files, symlinks, or another store.
+            fs::hard_link(&pending, &path)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(receipt);
+        }
+        result
+    })();
+    let _ = fs::remove_file(pending);
+    result?;
+    Ok(path)
 }
 
-pub fn remove_launcher(dir: &Path, recipe: &Recipe, profile: &str) {
-    let _ = fs::remove_file(launcher_path(dir, recipe, profile));
-    let _ = fs::remove_file(profile_copy(dir, recipe, profile));
+pub fn remove_launcher(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) {
+    let Some(path) = launcher_path(base, dir, recipe, profile) else {
+        return;
+    };
+    if fs::remove_file(path).is_ok() {
+        let _ = fs::remove_file(dir.join(MENU_RECEIPT));
+        let _ = fs::remove_file(dir.join(MENU_COPY));
+    }
 }
 
-pub fn after_commit(_dir: &Path, _recipe: &Recipe, _profile: &str) -> Result<(), Failure> {
-    Ok(())
+pub fn after_commit(
+    base: &Path,
+    dir: &Path,
+    recipe: &Recipe,
+    profile: &str,
+) -> Result<(), Failure> {
+    write_menu(base, dir, recipe, profile)
+        .map(|_| ())
+        .map_err(|error| Failure::PartialSetupRolledBack {
+            step: "Linux menu registration".into(),
+            source: error.to_string(),
+        })
 }
 
 pub fn check_supported(_target: &Path) -> Result<(), Failure> {

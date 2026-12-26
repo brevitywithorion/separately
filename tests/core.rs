@@ -585,21 +585,11 @@ fn plan_json_is_a_golden_snapshot() {
     let esc = sep.replace('\\', "\\\\");
     let dir = format!("golden{esc}profiles{esc}fixture{esc}work{esc}data");
     #[cfg(target_os = "macos")]
-    let wrapper = {
-        let apps = std::env::var_os("SEPARATELY_APPS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                    .join("Applications")
-                    .join("Separately")
-            });
-        format!(
-            ",\"wrapper\":\"{}\"",
-            apps.join("Fixture (work).app").display()
-        )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let wrapper = String::new();
+    let wrapper = ",\"wrapper\":null";
+    #[cfg(target_os = "linux")]
+    let wrapper = ",\"launcher\":null";
+    #[cfg(windows)]
+    let wrapper = "";
     let expected = format!(
         "{{\"app\":\"fixture\",\"args\":[\"--user-data-dir={dir}\",\"--class=separately-fixture-work\"],\"binary\":\"canary\",\"data_dir\":\"{dir}\",\"env\":[[\"SEPARATELY_PROFILE_DIR\",\"{dir}\"]],\"isolation_mode\":\"flag-only\",\"oauth_guidance\":\"none\",\"oauth_mode\":\"none\",\"profile\":\"work\"{wrapper}}}\n"
     );

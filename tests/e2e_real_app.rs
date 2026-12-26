@@ -244,26 +244,42 @@ fn create_profiles(base: &Path, xdg: &Path, apps: &Path) {
     }
 }
 
-fn assert_native_launcher(base: &Path, xdg: &Path, apps: &Path, profile: &str) {
+fn assert_native_launcher(base: &Path, xdg: &Path, apps: &Path, profile: &str) -> PathBuf {
     let _ = (base, xdg, apps);
     #[cfg(target_os = "linux")]
     {
-        let launcher = xdg
-            .join("applications")
-            .join(format!("separately-vscode-{profile}.desktop"));
+        let launcher = PathBuf::from(
+            fs::read_to_string(
+                base.join("profiles/vscode")
+                    .join(profile)
+                    .join("linux-menu.path"),
+            )
+            .expect("read registered launcher"),
+        );
+        assert!(
+            launcher.parent() == Some(xdg.join("applications").canonicalize().unwrap().as_path())
+        );
         let content = fs::read_to_string(&launcher).expect("read profile desktop entry");
         assert!(
             content.contains(&format!("StartupWMClass=separately-vscode-{profile}")),
             "missing per-profile Linux window identity in {}: {content}",
             launcher.display()
         );
+        launcher
     }
     #[cfg(target_os = "macos")]
     {
-        let launcher = apps
-            .join(format!("VS Code ({profile}).app"))
-            .join("Contents/Info.plist");
-        let content = fs::read_to_string(&launcher).expect("read profile app bundle metadata");
+        let launcher = PathBuf::from(
+            fs::read_to_string(
+                base.join("profiles/vscode")
+                    .join(profile)
+                    .join("macos-wrapper.path"),
+            )
+            .expect("read registered wrapper"),
+        );
+        assert!(launcher.parent() == Some(apps.canonicalize().unwrap().as_path()));
+        let content = fs::read_to_string(launcher.join("Contents/Info.plist"))
+            .expect("read profile app bundle metadata");
         assert!(
             content.contains(&format!(
                 "com.smresponsibilities.separately.vscode.{profile}"
@@ -271,6 +287,7 @@ fn assert_native_launcher(base: &Path, xdg: &Path, apps: &Path, profile: &str) {
             "missing per-profile macOS bundle identity in {}: {content}",
             launcher.display()
         );
+        launcher
     }
     #[cfg(windows)]
     {
@@ -294,22 +311,15 @@ fn assert_native_launcher(base: &Path, xdg: &Path, apps: &Path, profile: &str) {
             "wrong Windows display identity: {}",
             String::from_utf8_lossy(&output.stdout)
         );
+        launcher
     }
 }
 
-fn assert_native_launcher_removed(base: &Path, xdg: &Path, apps: &Path, profile: &str) {
-    let _ = (base, xdg, apps);
-    #[cfg(target_os = "linux")]
+fn assert_native_launcher_removed(launcher: &Path, profile: &str) {
     assert!(
-        !xdg.join("applications")
-            .join(format!("separately-vscode-{profile}.desktop"))
-            .exists(),
-        "Linux launcher survived purge for {profile}"
-    );
-    #[cfg(target_os = "macos")]
-    assert!(
-        !apps.join(format!("VS Code ({profile}).app")).exists(),
-        "macOS app bundle survived purge for {profile}"
+        !launcher.exists(),
+        "native launcher survived purge for {profile}: {}",
+        launcher.display()
     );
     #[cfg(windows)]
     {
@@ -321,14 +331,6 @@ fn assert_native_launcher_removed(base: &Path, xdg: &Path, apps: &Path, profile:
         assert!(
             !output.status.success(),
             "Windows AppUserModelId survived purge for {profile}"
-        );
-        assert!(
-            !base
-                .join("profiles/vscode")
-                .join(profile)
-                .join(format!("vscode-{profile}.lnk"))
-                .exists(),
-            "Windows shortcut survived purge for {profile}"
         );
     }
 }
@@ -1453,10 +1455,11 @@ fn official_vscode_launches_two_isolated_persistent_profiles() {
     }
 
     create_profiles(base.path(), &xdg, &apps);
-    for profile in [ALPHA, BETA] {
+    let launchers = [ALPHA, BETA].map(|profile| {
         seed_profile_state(base.path(), profile);
-        assert_native_launcher(base.path(), &xdg, &apps, profile);
-    }
+        assert_native_launcher(base.path(), &xdg, &apps, profile)
+    });
+    assert_ne!(launchers[0], launchers[1]);
 
     let shared_settings = base.path().join("shared/vscode/User/settings.json");
     fs::create_dir_all(shared_settings.parent().unwrap())
@@ -1681,7 +1684,7 @@ fn official_vscode_launches_two_isolated_persistent_profiles() {
     checked(diverged, "diff copied VS Code settings");
     assert!(diverged_text.contains("diverged"), "{diverged_text}");
 
-    for profile in [ALPHA, BETA] {
+    for (profile, launcher) in [ALPHA, BETA].into_iter().zip(launchers) {
         #[cfg(windows)]
         {
             // taskkill reports termination before every file handle is
@@ -1706,7 +1709,7 @@ fn official_vscode_launches_two_isolated_persistent_profiles() {
             !base.path().join("profiles/vscode").join(profile).exists(),
             "profile data survived purge for {profile}"
         );
-        assert_native_launcher_removed(base.path(), &xdg, &apps, profile);
+        assert_native_launcher_removed(&launcher, profile);
     }
     assert_eq!(
         fs::read_to_string(&shared_settings).unwrap(),

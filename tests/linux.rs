@@ -283,6 +283,13 @@ fn sandbox_hides_real_paths_and_shows_the_profile() {
     );
 }
 
+fn installed_menu(store: &Path, app: &str, profile: &str) -> PathBuf {
+    PathBuf::from(
+        fs::read_to_string(profile_dir(store, app, profile).join("linux-menu.path"))
+            .expect("read installed Linux menu registration"),
+    )
+}
+
 #[test]
 fn desktop_file_validates_when_the_tool_is_present() {
     let Some(validator) = which("desktop-file-validate") else {
@@ -296,9 +303,7 @@ fn desktop_file_validates_when_the_tool_is_present() {
         .output()
         .unwrap();
     assert_eq!(add.status.code(), Some(0));
-    let entry = home
-        .join("applications")
-        .join("separately-cursor-p1.desktop");
+    let entry = installed_menu(&home, "cursor", "p1");
     assert!(entry.is_file(), "{}", entry.display());
     let text = fs::read_to_string(&entry).unwrap();
     assert!(text.contains("StartupWMClass=separately-cursor-p1"));
@@ -460,7 +465,7 @@ fn gio_launch_uses_installed_cli_even_without_cargo_on_desktop_path() {
         let recorded = lab.join(format!("argv-{index}"));
         let setup = run_copied_binary(&executable, &["add", "vscode", "work"], &store, &menu);
         assert!(setup.status.success(), "{setup:?}");
-        let entry = menu.join("applications/separately-vscode-work.desktop");
+        let entry = installed_menu(&store, "vscode", "work");
         if let Some(validate) = which("desktop-file-validate") {
             let result = Command::new(validate).arg(&entry).output().unwrap();
             assert!(result.status.success(), "{result:?}");
@@ -510,4 +515,170 @@ fn gio_launch_uses_installed_cli_even_without_cargo_on_desktop_path() {
         assert!(profile.is_dir());
         fs::remove_file(fallback).unwrap();
     }
+}
+
+#[test]
+fn shared_menu_keeps_equal_profiles_in_their_own_stores_and_never_deletes_a_foreign_entry() {
+    let Some(gio) = which("gio") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "hosted Linux must install gio"
+        );
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let lab = tmp("desktop-cross-store");
+    let menu = lab.join("xdg");
+    let applications = menu.join("applications");
+    let vendor = lab.join("vendor");
+    let different_menu = lab.join("wrong-xdg");
+    fs::create_dir_all(&applications).unwrap();
+    fs::create_dir_all(&vendor).unwrap();
+    let record = lab.join("launch-receipt");
+    let editor = vendor.join("code");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s\\n' \"$SEPARATELY_HOME\" \"$SEPARATELY_RECIPES_DIR\" \"$@\" > \"$LAUNCH_RECEIPT\"\n",
+    ).unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    let legacy = applications.join("separately-vscode-work.desktop");
+    fs::write(&legacy, "unowned legacy launcher").unwrap();
+    let a = lab.join("store a=%f quote\" \u{20ac}");
+    let b = lab.join("store b's $path%");
+    let ar = lab.join("recipe A \x60 %u");
+    let br = lab.join("recipe B slash\\");
+    for dir in [&ar, &br] {
+        fs::create_dir(dir).unwrap();
+    }
+
+    let call = |args: &[&str], store: &Path, recipes: &Path, menus: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("SEPARATELY_HOME", store)
+            .env("SEPARATELY_RECIPES_DIR", recipes)
+            .env("XDG_DATA_HOME", menus)
+            .output()
+            .unwrap()
+    };
+    let expect_ok = |out: std::process::Output| {
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (store, recipes) in [(&a, &ar), (&b, &br)] {
+        expect_ok(call(&["add", "vscode", "work"], store, recipes, &menu));
+        fs::write(
+            profile_dir(store, "vscode", "work").join("data/keep"),
+            "profile data",
+        )
+        .unwrap();
+    }
+    let left = installed_menu(&a, "vscode", "work");
+    let right = installed_menu(&b, "vscode", "work");
+    assert_ne!(left, right);
+    for (entry, store, recipes, ambient, ambient_recipes) in
+        [(&left, &a, &ar, &b, &br), (&right, &b, &br, &a, &ar)]
+    {
+        assert!(entry.starts_with(&applications));
+        if let Some(validate) = which("desktop-file-validate") {
+            expect_ok(Command::new(validate).arg(entry).output().unwrap());
+        }
+        let registered = expect_ok(call(
+            &["plan", "vscode", "work", "--json"],
+            store,
+            recipes,
+            &different_menu,
+        ));
+        assert!(
+            registered.contains(&format!("\"launcher\":\"{}\"", entry.display())),
+            "{registered}"
+        );
+        let desktop = fs::read_to_string(entry).unwrap();
+        let icon = profile_dir(store, "vscode", "work").join("icon.png");
+        assert!(icon.is_file());
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line == format!("Icon={}", icon.display())),
+            "{desktop}"
+        );
+        let _ = fs::remove_file(&record);
+        expect_ok(
+            Command::new(&gio)
+                .arg("launch")
+                .arg(entry)
+                .env("PATH", &vendor)
+                .env("SEPARATELY_HOME", ambient)
+                .env("SEPARATELY_RECIPES_DIR", ambient_recipes)
+                .env("XDG_DATA_HOME", &menu)
+                .env("LAUNCH_RECEIPT", &record)
+                .output()
+                .unwrap(),
+        );
+        let expected = format!(
+            "--user-data-dir={}",
+            profile_dir(store, "vscode", "work").join("data").display()
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let observed = loop {
+            if let Ok(text) = fs::read_to_string(&record) {
+                if text.lines().any(|line| line == expected) {
+                    break text;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "menu did not reach its registered profile"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let lines: Vec<_> = observed.lines().collect();
+        assert_eq!(
+            &lines[..2],
+            &[store.to_str().unwrap(), recipes.to_str().unwrap()]
+        );
+    }
+    let saved = fs::read(b.join("profiles.json")).unwrap();
+    let right_entry = fs::read(&right).unwrap();
+    expect_ok(call(
+        &["remove", "vscode", "work", "--purge"],
+        &a,
+        &ar,
+        &different_menu,
+    ));
+    assert!(
+        !left.exists(),
+        "changed XDG must still remove the owned menu"
+    );
+    assert_eq!(fs::read(&right).unwrap(), right_entry);
+    assert_eq!(fs::read(b.join("profiles.json")).unwrap(), saved);
+    assert_eq!(
+        fs::read(profile_dir(&b, "vscode", "work").join("data/keep")).unwrap(),
+        b"profile data"
+    );
+
+    // An occupied deterministic path is not permission to overwrite it;
+    // failure rolls back the just-added profile and catalog entry.
+    fs::write(&left, "foreign menu").unwrap();
+    let a_before = fs::read(a.join("profiles.json")).unwrap();
+    let occupied = call(&["add", "vscode", "work"], &a, &ar, &menu);
+    assert_eq!(occupied.status.code(), Some(31), "{occupied:?}");
+    assert_eq!(fs::read(&left).unwrap(), b"foreign menu");
+    assert_eq!(fs::read(a.join("profiles.json")).unwrap(), a_before);
+    assert!(!profile_dir(&a, "vscode", "work").exists());
+    assert_eq!(
+        fs::read_to_string(&legacy).unwrap(),
+        "unowned legacy launcher"
+    );
+
+    // Replaced menu with a valid name and foreign contents is also not owned.
+    fs::write(&right, "foreign replacement").unwrap();
+    let plan = expect_ok(call(&["plan", "vscode", "work", "--json"], &b, &br, &menu));
+    assert!(plan.contains("\"launcher\":null"), "{plan}");
+    expect_ok(call(&["remove", "vscode", "work"], &b, &br, &menu));
+    assert_eq!(fs::read(&right).unwrap(), b"foreign replacement");
+    assert_eq!(
+        fs::read(profile_dir(&b, "vscode", "work").join("data/keep")).unwrap(),
+        b"profile data"
+    );
 }

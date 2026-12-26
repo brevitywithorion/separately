@@ -71,13 +71,15 @@ recorded its store, so it is left untouched: replace its pinned shortcut with
 the newly reported wrapper. Use `separately run <app> <profile>` if an old
 wrapper cannot be verified.
 
-On Linux, newly generated menu entries point to the Separately executable
-that created them, so a Cargo install does not require the desktop session to
-inherit your shell's `PATH`. In-place upgrades keep working at the same path.
-If you move the installation, an old menu entry may no longer appear; update
-its `TryExec` and `Exec` paths or reinstall at the original location. Do not
-remove the profile just to repair a menu entry. The desktop session still
-supplies your normal `HOME`, XDG paths, and any `SEPARATELY_HOME` override.
+On Linux, new menu entries remember the installing CLI, profile store and
+recipe directory, so they launch the correct profile even when the desktop
+session does not inherit those settings. Two stores may register the same
+profile name without sharing a menu file. `separately plan <app> <profile>
+--json` reports the owned entry as `launcher`, or `null` when it cannot
+verify one. Older menu entries did not record their owner and are left alone.
+If a CLI moves or only a legacy menu entry exists, launch the profile directly
+from the installed CLI and the intended store; do not remove the profile to
+fix a menu entry. Linux window grouping still depends on the target app.
 
 ## Recipe format (schema v1)
 
