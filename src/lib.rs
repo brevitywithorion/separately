@@ -1141,18 +1141,19 @@ fn corrupt(base: &Path, why: &str) -> Failure {
 
 /// Loads profiles.json. A corrupt store is moved aside to
 /// profiles.json.corrupt.<epoch>.bak and reported; it is never overwritten.
-pub fn load_store(base: &Path) -> Result<BTreeMap<(String, String), Entry>, Failure> {
+fn read_store_snapshot(base: &Path) -> Result<BTreeMap<(String, String), Entry>, String> {
     let path = store_path(base);
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(corrupt(base, &e.to_string())),
+        Err(e) => return Err(e.to_string()),
     };
-    let value = match parse_json_text(&text) {
-        Ok(v) => v,
-        Err(why) => return Err(corrupt(base, &why)),
-    };
-    store_from_json(value).map_err(|why| corrupt(base, &why))
+    let value = parse_json_text(&text)?;
+    store_from_json(value)
+}
+
+pub fn load_store(base: &Path) -> Result<BTreeMap<(String, String), Entry>, Failure> {
+    read_store_snapshot(base).map_err(|why| corrupt(base, &why))
 }
 
 /// Atomically writes profiles.json: a temp file in the same directory, then
@@ -1343,6 +1344,17 @@ pub fn add_profile(
     badge: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<PathBuf, Failure> {
+    add_profile_with(base, app, profile, badge, proxy, platform::after_commit)
+}
+
+fn add_profile_with(
+    base: &Path,
+    app: &str,
+    profile: &str,
+    badge: Option<&str>,
+    proxy: Option<&str>,
+    install: impl FnOnce(&Path, &Path, &Recipe, &str) -> Result<(), Failure>,
+) -> Result<PathBuf, Failure> {
     slug_profile(profile)?;
     if let Some(spec) = badge {
         if badge_colour(spec).is_none() {
@@ -1372,49 +1384,90 @@ pub fn add_profile(
             reason: recipe.reason.clone(),
         });
     }
-    let store = StoreLock::acquire(base)?;
-    let base = store.root();
-    let previous = load_store(base)?;
+    let setup_error = |e: std::io::Error| Failure::PartialSetupRolledBack {
+        step: "profile store resolution".into(),
+        source: e.to_string(),
+    };
+    fs::create_dir_all(base).map_err(setup_error)?;
+    let base = fs::canonicalize(base).map_err(setup_error)?;
     let key = (app.to_string(), profile.to_string());
-    if previous.contains_key(&key) {
-        return Err(invalid(
+    let duplicate = || {
+        invalid(
             "profile",
             0,
             format!("profile {app}/{profile} already exists (remove it first)"),
-        ));
-    }
-    let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
-    let mut pending = profile_create::Creation::reserve(base, app, profile)?;
-    let dir = pending.path().to_path_buf();
-    let mut next = previous.clone();
-    next.insert(
-        key,
-        Entry {
-            app: app.to_string(),
-            profile: profile.to_string(),
-            badge: badge.map(str::to_string),
-            proxy: proxy.map(str::to_string),
-            links: BTreeMap::new(),
-            link_mode: None,
-            oauth_acknowledged: false,
-            status: recipe.status.clone(),
-        },
-    );
-    let mut catalog_written = false;
-    let result = (|| {
-        pending.prepare(&recipe, badge)?;
-        pending.verify()?;
-        save_store(base, &next)?;
-        catalog_written = true;
-        pending.verify()?;
-        platform::after_commit(base, &dir, &recipe, profile)
-    })();
-    if let Err(f) = result {
-        if catalog_written {
-            // If the index cannot be restored, keep the directory it refers
-            // to rather than making an already incomplete setup worse.
-            save_store(base, &previous)?;
+        )
+    };
+    // Avoid doing native launcher work for an already registered profile.
+    // This snapshot is read-only: only the leased path may back up corruption.
+    let before = match read_store_snapshot(&base) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            let lease = StoreLock::acquire(&base)?;
+            if lease.root() != base {
+                return Err(config_unlink::refuse(
+                    &base,
+                    "profile store changed during setup",
+                ));
+            }
+            load_store(&base)?
         }
+    };
+    if before.contains_key(&key) {
+        return Err(duplicate());
+    }
+    let _lifecycle = profile_lifecycle_lock(&base, app, profile)?;
+
+    let mut pending = profile_create::Creation::reserve(&base, app, profile)?;
+    let dir = pending.path().to_path_buf();
+    // Per-profile setup includes native shell/filesystem operations. The
+    // profile lease protects this identity without blocking other names.
+    // The catalog is still untouched; clicking a provisional native launcher
+    // cannot run this profile while its lifecycle lease is held.
+    let prepared = pending
+        .prepare(&recipe, badge)
+        .and_then(|()| pending.verify())
+        .and_then(|()| install(&base, &dir, &recipe, profile));
+    if let Err(f) = prepared {
+        pending.rollback()?;
+        return Err(f);
+    }
+
+    let committed = (|| {
+        let lease = StoreLock::acquire(&base)?;
+        if lease.root() != base {
+            return Err(config_unlink::refuse(
+                &base,
+                "profile store changed before catalog commit",
+            ));
+        }
+        pending.verify()?;
+        // Merge into the current catalog, not the snapshot taken before the
+        // launcher installed. Independent profiles may have committed since.
+        let mut entries = load_store(&base)?;
+        if entries.contains_key(&key) {
+            return Err(duplicate());
+        }
+        entries.insert(
+            key.clone(),
+            Entry {
+                app: app.to_string(),
+                profile: profile.to_string(),
+                badge: badge.map(str::to_string),
+                proxy: proxy.map(str::to_string),
+                links: BTreeMap::new(),
+                link_mode: None,
+                oauth_acknowledged: false,
+                status: recipe.status.clone(),
+            },
+        );
+        save_store(&base, &entries)
+    })();
+    if let Err(f) = committed {
+        // Nothing was committed to the catalog by this attempt. Remove only
+        // its verified native launcher and owned files, not any other writer.
+        pending.verify()?;
+        platform::remove_launcher(&base, &dir, &recipe, profile);
         pending.rollback()?;
         return Err(f);
     }
@@ -2713,5 +2766,110 @@ pub fn diff_profile(base: &Path, app: &str, profile: &str, json: bool) -> Result
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod catalog_installation_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn late_catalog_conflict_cleans_only_its_own_prepared_profile() {
+        let base = std::env::temp_dir().join(format!(
+            "separately-catalog-conflict-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&base).unwrap();
+        let mut competing = BTreeMap::new();
+        let result = add_profile_with(
+            &base,
+            "cursor",
+            "unregistered",
+            None,
+            None,
+            |base, _, _, _| {
+                // Simulate an older catalog-only writer that doesn't use the
+                // current profile lease. Adding must not overwrite its entry.
+                let _lease = StoreLock::acquire(base)?;
+                let entry = Entry {
+                    app: "cursor".into(),
+                    profile: "unregistered".into(),
+                    badge: Some("green".into()),
+                    proxy: None,
+                    links: Default::default(),
+                    link_mode: None,
+                    oauth_acknowledged: true,
+                    status: Status::Untested,
+                };
+                competing.insert(("cursor".into(), "unregistered".into()), entry);
+                save_store(base, &competing)
+            },
+        );
+        assert!(matches!(result, Err(Failure::InvalidInput { .. })));
+        let final_state = load_store(&base).unwrap();
+        assert!(final_state[&("cursor".into(), "unregistered".into())].oauth_acknowledged);
+        assert!(!profile_dir(&base, "cursor", "unregistered").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn another_profile_can_commit_before_a_blocked_launcher_install_finishes() {
+        let base = std::env::temp_dir().join(format!(
+            "separately-launcher-contention-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&base).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let other_base = base.clone();
+        let slow = std::thread::spawn(move || {
+            add_profile_with(&other_base, "cursor", "slow", None, None, |_, _, _, _| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(base.join("store.lease"))
+            .unwrap();
+        let catalog_was_available = lock.try_lock().is_ok();
+        let fast = if catalog_was_available {
+            lock.unlock().unwrap();
+            Some(add_profile_with(
+                &base,
+                "cursor",
+                "fast",
+                None,
+                None,
+                |_, _, _, _| Ok(()),
+            ))
+        } else {
+            None
+        };
+        let during = load_store(&base).unwrap();
+        let early_launch = ProfileRun::acquire(&base, "cursor", "slow").err();
+        release_tx.send(()).unwrap();
+        let slow = slow.join().unwrap();
+        let entries = load_store(&base).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+
+        assert!(slow.is_ok(), "{slow:?}");
+        assert!(
+            catalog_was_available,
+            "a slow per-profile launcher installation held the global catalog lease"
+        );
+        assert!(fast.is_some_and(|result| result.is_ok()));
+        assert!(during.contains_key(&("cursor".into(), "fast".into())));
+        assert!(!during.contains_key(&("cursor".into(), "slow".into())));
+        assert!(matches!(early_launch, Some(Failure::ProfileLocked { .. })));
+        assert!(entries.contains_key(&("cursor".into(), "fast".into())));
+        assert!(entries.contains_key(&("cursor".into(), "slow".into())));
     }
 }
