@@ -945,7 +945,11 @@ fn apply_flags(strategies: &mut [CandidateStrategy], flags: &BTreeSet<String>) {
     }
 }
 
-fn build_candidates(framework: Framework, flags: &BTreeSet<String>) -> Vec<CandidateStrategy> {
+fn build_candidates(
+    framework: Framework,
+    flags: &BTreeSet<String>,
+    target_os: &str,
+) -> Vec<CandidateStrategy> {
     let mut out = Vec::new();
     match framework {
         Framework::VscodeFork => {
@@ -1079,20 +1083,28 @@ fn build_candidates(framework: Framework, flags: &BTreeSet<String>) -> Vec<Candi
             });
         }
         Framework::Gecko => {
-            let args = vec![
+            let mut args = vec![
                 "--profile".to_string(),
                 "{profile_dir}".to_string(),
                 "--no-remote".to_string(),
             ];
             let base_env = env_map(&[("SEPARATELY_PROFILE_DIR", "{profile_dir}")]);
             let caveats = vec!["Profile manager lockfile applies".to_string()];
+            let mut profile_caveats = caveats.clone();
+            if target_os == "windows" {
+                // Firefox's launcher would otherwise report a successful
+                // handoff as process exit before the browser closes. Ask it
+                // to wait; do not disable the launcher or relax liveness.
+                args.push("--wait-for-browser".into());
+                profile_caveats.push("Windows Gecko launcher waits for the browser process".into());
+            }
             out.push(CandidateStrategy {
                 tier: 1,
                 name: "gecko_profile".into(),
                 args: args.clone(),
                 env: base_env.clone(),
                 window_stamp: false,
-                caveats: caveats.clone(),
+                caveats: profile_caveats.clone(),
             });
             out.push(CandidateStrategy {
                 tier: 2,
@@ -1100,7 +1112,7 @@ fn build_candidates(framework: Framework, flags: &BTreeSet<String>) -> Vec<Candi
                 args,
                 env: with_os_env(base_env),
                 window_stamp: false,
-                caveats: caveats.clone(),
+                caveats: profile_caveats.clone(),
             });
             out.push(CandidateStrategy {
                 tier: 3,
@@ -1375,7 +1387,7 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
     let requires_verify = confidence == Confidence::Low
         || flags.contains("app_sandbox")
         || flags.contains("appimage_fuse");
-    let candidate_strategies = build_candidates(framework, &flags);
+    let candidate_strategies = build_candidates(framework, &flags, os_key());
 
     Ok(ProbeFingerprint {
         resolved_binary: target.resolved_binary,
@@ -1388,4 +1400,34 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
         warnings,
         requires_verify,
     })
+}
+
+#[cfg(test)]
+mod gecko_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn only_profile_bound_windows_gecko_candidates_keep_native_launcher_alive() {
+        let flags = BTreeSet::new();
+        for (os, windows) in [("windows", true), ("macos", false), ("linux", false)] {
+            let candidates = build_candidates(Framework::Gecko, &flags, os);
+            assert_eq!(candidates.len(), 3);
+            for candidate in &candidates[..2] {
+                let mut exact = vec!["--profile", "{profile_dir}", "--no-remote"];
+                if windows {
+                    exact.push("--wait-for-browser");
+                }
+                assert_eq!(candidate.args, exact, "{os}: {}", candidate.name);
+            }
+            assert!(candidates[2].args.is_empty(), "{os}");
+            assert!(
+                candidates[2].caveats.iter().all(|c| !c.contains("waits")),
+                "the fallback takes no launcher option: {os}"
+            );
+            let electron = build_candidates(Framework::Electron, &flags, os);
+            assert!(electron
+                .iter()
+                .all(|c| !c.args.iter().any(|a| a == "--wait-for-browser")));
+        }
+    }
 }

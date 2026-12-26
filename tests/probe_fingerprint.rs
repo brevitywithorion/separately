@@ -268,14 +268,13 @@ fn gecko_is_detected_from_omni_ja_and_xul() {
     assert_eq!(fingerprint.framework, Framework::Gecko);
     assert_eq!(fingerprint.confidence, Confidence::High);
     let first = &fingerprint.candidate_strategies[0];
-    assert_eq!(
-        first.args,
-        vec![
-            "--profile".to_string(),
-            "{profile_dir}".to_string(),
-            "--no-remote".to_string()
-        ]
-    );
+    let mut exact = vec!["--profile", "{profile_dir}", "--no-remote"];
+    if cfg!(windows) {
+        exact.push("--wait-for-browser");
+    }
+    assert_eq!(first.args, exact);
+    assert_eq!(fingerprint.candidate_strategies[1].args, exact);
+    assert!(fingerprint.candidate_strategies[2].args.is_empty());
     assert!(first.args.contains(&"--profile".to_string()));
     assert!(first.args.contains(&"{profile_dir}".to_string()));
     assert!(first.args.contains(&"--no-remote".to_string()));

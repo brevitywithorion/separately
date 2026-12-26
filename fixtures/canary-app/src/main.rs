@@ -79,13 +79,19 @@ fn main() {
         eprintln!("canary-app: --user-data-dir is not accepted");
         exit(2);
     }
+    let mock_gecko_launcher = env_flag("CANARY_GECKO_LAUNCHER");
     let no_write = flag(&args, "--no-write", "CANARY_NO_WRITE");
     let collapse_second = flag(&args, "--collapse-second", "CANARY_COLLAPSE_SECOND");
     let leak_home = arg(&args, "--leak-home").or_else(|| env_nonempty("CANARY_LEAK_HOME"));
     let dir = if ignore_user_data_dir || reject_user_data_dir {
         default_data_dir()
     } else {
-        match arg(&args, "--user-data-dir") {
+        let data_arg = if mock_gecko_launcher {
+            "--profile"
+        } else {
+            "--user-data-dir"
+        };
+        match arg(&args, data_arg) {
             Some(d) => PathBuf::from(d),
             None => {
                 eprintln!("canary-app: --user-data-dir <dir> is required");
@@ -196,7 +202,9 @@ fn main() {
                 0
             }
         });
-    if hold > 0 {
+    // Model a launcher that exits zero on handoff, not a browser process
+    // that crashed. Only the explicit wait switch keeps the parent alive.
+    if hold > 0 && (!mock_gecko_launcher || args.iter().any(|arg| arg == "--wait-for-browser")) {
         std::thread::sleep(Duration::from_millis(hold));
     }
     if let Some(path) = &lock {

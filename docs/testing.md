@@ -46,6 +46,13 @@ CI real-app E2E proves automated launch and isolation mechanics, not physical de
 
 No release tag without this checklist passing and its result recorded in the release notes.
 
+For Gecko on Windows, the profile candidates use Firefox's
+`--wait-for-browser`: launcher handoff must not look like browser exit.
+The Linux and Windows canaries still reject an early zero exit and require
+both profiles to write state independently with no leaks. The flag is not
+a sandbox override and is never passed to Gecko on Linux or macOS. A pass
+for these fixtures does not replace the official browser gauntlet.
+
 On Linux, the strategy probe mounts a fresh, minimal device tree in bubblewrap
 rather than bind-mounting the host's `/dev`. A runtime regression opens
 `/dev/null` for both reading and writing and verifies the host-home sentinel

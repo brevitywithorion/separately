@@ -166,3 +166,129 @@ fn missing_bubblewrap_never_executes_a_probe_target_on_the_host() {
     );
     assert!(!stderr.contains("bootstrap probe-a"), "{stderr}");
 }
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn gecko_launcher_handoff_does_not_pass_without_two_live_profiles() {
+    let root =
+        std::env::temp_dir().join(format!("separately-gecko-launcher-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let exe = root.join(if cfg!(windows) {
+        "firefox.exe"
+    } else {
+        "firefox"
+    });
+    std::fs::copy(common::canary_app(), &exe).unwrap();
+    std::fs::write(root.join("omni.ja"), b"fixture only").unwrap();
+    std::fs::write(
+        root.join(if cfg!(windows) {
+            "xul.dll"
+        } else {
+            "libxul.so"
+        }),
+        b"fixture only",
+    )
+    .unwrap();
+
+    // A fresh process carries only fixture settings. This avoids mutating
+    // the environment of unrelated parallel tests, including DISPLAY.
+    let report = root.join("windows-gecko-receipt.json");
+    let quiet_probe = |no_wait| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_separately"));
+        if cfg!(windows) && !no_wait {
+            command
+                .arg("probe")
+                .arg(&exe)
+                .args(["--verify", "--timeout", "3", "--report"])
+                .arg(&report);
+        } else {
+            // The Linux fixture binary is an oracle for the launcher contract,
+            // not Firefox Windows runtime. The real Windows option wiring is
+            // asserted in probe_fingerprint and in the Windows path above.
+            command = Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "probe_gecko_launcher_fixture_worker",
+                "--ignored",
+                "--nocapture",
+            ]);
+            command.env("SEPARATELY_TEST_GECKO_FIXTURE", &exe);
+            command.env_remove("SEPARATELY_TEST_GECKO_NO_WAIT");
+            if no_wait {
+                command.env("SEPARATELY_TEST_GECKO_NO_WAIT", "1");
+            }
+        }
+        command
+            .env("CANARY_GECKO_LAUNCHER", "1")
+            .env("DISPLAY", ":99");
+        command.output().unwrap()
+    };
+    let negative = quiet_probe(true);
+    assert!(negative.status.success(), "{negative:?}");
+    assert!(
+        String::from_utf8_lossy(&negative.stdout).contains("GECKO_NO_WAIT_REFUSED"),
+        "{negative:?}"
+    );
+    let positive = quiet_probe(false);
+    assert!(positive.status.success(), "{positive:?}");
+    if cfg!(windows) {
+        let receipt = String::from_utf8_lossy(&positive.stderr);
+        assert!(
+            receipt.contains("phase 2/4: dual-instance check"),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains("decoy_home diff (0 leaked paths)"),
+            "{receipt}"
+        );
+        let saved = std::fs::read_to_string(report).unwrap();
+        assert!(
+            saved.contains(r#""windows_job_containment":"pass""#),
+            "{saved}"
+        );
+    } else {
+        assert!(
+            String::from_utf8_lossy(&positive.stdout).contains("GECKO_WAIT_VERIFIED"),
+            "{positive:?}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[ignore = "invoked as a fresh process by gecko_launcher_handoff_does_not_pass_without_two_live_profiles"]
+#[test]
+fn probe_gecko_launcher_fixture_worker() {
+    let Some(raw) = std::env::var_os("SEPARATELY_TEST_GECKO_FIXTURE") else {
+        return;
+    };
+    let exe = PathBuf::from(raw);
+    let mut strategy = probe_path(&exe).unwrap().candidate_strategies.remove(0);
+    if std::env::var_os("SEPARATELY_TEST_GECKO_NO_WAIT").is_some() {
+        strategy.args.retain(|arg| arg != "--wait-for-browser");
+        let attempt = verify_candidate(&exe, &strategy, 3, false, &mut |_| ());
+        assert!(
+            !attempt.passed && matches!(attempt.exit_code, 23 | 24),
+            "{attempt:?}"
+        );
+        println!("GECKO_NO_WAIT_REFUSED");
+        return;
+    }
+    if !cfg!(windows) {
+        strategy.args.push("--wait-for-browser".into());
+    }
+    let attempt = verify_candidate(&exe, &strategy, 3, false, &mut |_| ());
+    assert!(attempt.passed, "{attempt:?}");
+    assert!(attempt.duration_ms >= STABILIZATION_MILLIS, "{attempt:?}");
+    assert!(attempt.probe_a_pid.is_some() && attempt.probe_b_pid.is_some());
+    assert_ne!(attempt.probe_a_pid, attempt.probe_b_pid);
+    assert!(attempt.files_a > 0 && attempt.files_b > 0 && attempt.leaked_paths.is_empty());
+    println!("GECKO_WAIT_VERIFIED");
+}
