@@ -66,18 +66,9 @@ const MENU_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Objec
       <arg name="data" type="v" direction="in"/>
       <arg name="timestamp" type="u" direction="in"/>
     </method>
-    <method name="EventGroup">
-      <arg name="events" type="a(isvu)" direction="in"/>
-      <arg name="idErrors" type="ai" direction="out"/>
-    </method>
     <method name="AboutToShow">
       <arg name="id" type="i" direction="in"/>
       <arg name="needUpdate" type="b" direction="out"/>
-    </method>
-    <method name="AboutToShowGroup">
-      <arg name="ids" type="ai" direction="in"/>
-      <arg name="updatesNeeded" type="ai" direction="out"/>
-      <arg name="idErrors" type="ai" direction="out"/>
     </method>
     <property name="Version" type="u" access="read"/>
     <property name="TextDirection" type="s" access="read"/>
@@ -955,7 +946,9 @@ fn sni_property_names() -> &'static [&'static str] {
 
 fn menu_property(name: &str) -> Option<PropValue> {
     match name {
-        "Version" => Some(PropValue::U32(3)),
+        // libdbusmenu starts batching clicks at v3. We implement individual
+        // events only, so do not advertise batches we cannot dispatch.
+        "Version" => Some(PropValue::U32(2)),
         "TextDirection" => Some(PropValue::Str("ltr".into())),
         "Status" => Some(PropValue::Str("normal".into())),
         "IconThemePath" => Some(PropValue::StrArray(Vec::new())),
@@ -1560,28 +1553,11 @@ fn handle_menu_call(
             };
             (empty_reply(call, serial), outcome)
         }
-        "EventGroup" => {
-            let mut enc = Encoder::new();
-            enc.array(4, |_| {});
-            (
-                Message::method_return(call, serial, "ai", enc.into_vec()),
-                Outcome::None,
-            )
-        }
         "AboutToShow" => {
             let mut enc = Encoder::new();
             enc.boolean(false);
             (
                 Message::method_return(call, serial, "b", enc.into_vec()),
-                Outcome::None,
-            )
-        }
-        "AboutToShowGroup" => {
-            let mut enc = Encoder::new();
-            enc.array(4, |_| {});
-            enc.array(4, |_| {});
-            (
-                Message::method_return(call, serial, "aiai", enc.into_vec()),
                 Outcome::None,
             )
         }
@@ -1857,7 +1833,75 @@ mod tests {
         assert_eq!(reply.kind, 2);
         let mut dec = reply.decoder();
         assert_eq!(dec.signature().unwrap(), "u");
-        assert_eq!(dec.u32().unwrap(), 3);
+        assert_eq!(dec.u32().unwrap(), 2);
+    }
+
+    #[test]
+    fn libdbusmenu_client_click_uses_the_advertised_transport() {
+        let state = empty_state("libdbusmenu-negotiation");
+        let id = state
+            .entries
+            .iter()
+            .find(|entry| entry.label.starts_with("Create Cursor"))
+            .unwrap()
+            .id;
+        let mut props = Encoder::new();
+        props.string(MENU_IFACE);
+        props.string("Version");
+        let (reply, _) = invoke(
+            "Get",
+            PROPS_IFACE,
+            MENU_PATH,
+            "ss",
+            props.into_vec(),
+            &state,
+        );
+        let mut version = reply.decoder();
+        assert_eq!(version.signature().unwrap(), "u");
+        let version = version.u32().unwrap();
+
+        let mut event = Encoder::new();
+        let write = |out: &mut Encoder| {
+            out.i32(id);
+            out.string("clicked");
+            out.variant("i", 4, |v| v.i32(0));
+            out.u32(0);
+        };
+        // libdbusmenu's GTK client, used by XFCE, groups even a lone click
+        // when the server advertises version 3 or above.
+        let (method, signature) = if version >= 3 {
+            event.array(8, write);
+            ("EventGroup", "a(isvu)")
+        } else {
+            write(&mut event);
+            ("Event", "isvu")
+        };
+        let (reply, outcome) = invoke(
+            method,
+            MENU_IFACE,
+            MENU_PATH,
+            signature,
+            event.into_vec(),
+            &state,
+        );
+        assert_eq!(reply.kind, 2);
+        assert!(
+            matches!(outcome, Outcome::Execute(TrayAction::Create { app, profile }) if app == "cursor" && profile == "work"),
+            "advertised version {version} silently dropped the libdbusmenu {method} click"
+        );
+
+        // A client ignoring capability negotiation must get a real error,
+        // not a successful acknowledgement for an action we won't execute.
+        for (member, signature) in [("EventGroup", "a(isvu)"), ("AboutToShowGroup", "ai")] {
+            assert!(!MENU_XML.contains(member));
+            let (reply, outcome) =
+                invoke(member, MENU_IFACE, MENU_PATH, signature, Vec::new(), &state);
+            assert_eq!(
+                reply.error_name.as_deref(),
+                Some("org.freedesktop.DBus.Error.UnknownMethod")
+            );
+            assert!(matches!(outcome, Outcome::None));
+        }
     }
 
     #[test]
