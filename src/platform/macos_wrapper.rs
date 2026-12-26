@@ -204,25 +204,12 @@ impl Wrapper {
         let executables = wrapper.join("Contents/MacOS");
         let launcher = executables.join("launcher");
         let pending = executables.join(format!(".launcher-refresh-{}", std::process::id()));
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&pending)?;
-        let result = (|| {
-            file.write_all(script.as_bytes())?;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-            file.sync_all()?;
+        replace_executable(&pending, &launcher, script.as_bytes(), || {
             if self.registered_path(dir)? != wrapper {
                 return Err(bad_input("wrapper registration changed during refresh"));
             }
-            // Same-directory rename: Finder sees the old executable or the
-            // complete replacement, never a truncated/incomplete script.
-            fs::rename(&pending, &launcher)
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&pending);
-            return Err(error);
-        }
+            Ok(())
+        })?;
         Ok(wrapper)
     }
 
@@ -275,10 +262,61 @@ impl Wrapper {
     }
 }
 
+fn replace_executable(
+    pending: &Path,
+    launcher: &Path,
+    script: &[u8],
+    recheck: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = File::options().write(true).create_new(true).open(pending)?;
+    let result = (|| {
+        file.write_all(script)?;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        file.sync_all()?;
+        // The live filesystem name must never refer to an open writer.
+        // On Linux, exec(2) rejects such an inode with ETXTBSY even if it
+        // was synced. Close it before checking ownership and publishing.
+        drop(file);
+        recheck()?;
+        // Same-directory rename: Finder sees the old executable or the
+        // complete replacement, never a truncated/incomplete script.
+        fs::rename(pending, launcher)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(pending);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// An unrelated test thread may fork while an executable is being
+    /// written. Even a close-on-exec descriptor lives in that child until
+    /// its exec, so Linux can still report ETXTBSY after our writer closes.
+    /// Run launch fixtures in their own process with no competing threads.
+    fn run_in_isolated_process(test: &str) -> bool {
+        const CHILD: &str = "SEPARATELY_WRAPPER_TEST_CHILD";
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::{test}");
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&name)) {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(CHILD, &name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated wrapper test {name}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
 
     fn fixture(test: &str) -> PathBuf {
         let path =
@@ -289,7 +327,67 @@ mod tests {
     }
 
     #[test]
+    fn closes_staged_executable_before_final_ownership_check_and_publication() {
+        if !run_in_isolated_process(
+            "closes_staged_executable_before_final_ownership_check_and_publication",
+        ) {
+            return;
+        }
+        let root = fixture("publication");
+        let pending = root.join(".launcher-next");
+        let launcher = root.join("launcher");
+        fs::write(&launcher, b"old launcher").unwrap();
+        let script = b"#!/bin/sh\nprintf '%s\\n' ready\n";
+        replace_executable(&pending, &launcher, script, || {
+            assert_eq!(fs::read(&launcher).unwrap(), b"old launcher");
+            // Exec probes the exact replacement inode before it becomes
+            // visible at the public path. An open writer returns ETXTBSY
+            // on Linux, even when the bytes were synced successfully.
+            let output = Command::new(&pending).output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"ready\n");
+            Ok(())
+        })
+        .unwrap();
+        assert!(!pending.exists());
+        let output = Command::new(&launcher).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"ready\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_final_ownership_check_leaves_the_old_executable_untouched() {
+        if !run_in_isolated_process(
+            "rejected_final_ownership_check_leaves_the_old_executable_untouched",
+        ) {
+            return;
+        }
+        let root = fixture("rejected-publication");
+        let pending = root.join(".launcher-next");
+        let launcher = root.join("launcher");
+        let old = b"#!/bin/sh\nprintf '%s\\n' original\n";
+        fs::write(&launcher, old).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = replace_executable(&pending, &launcher, b"not published", || {
+            Err(bad_input("owner changed after staging"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(!pending.exists());
+        assert_eq!(fs::read(&launcher).unwrap(), old);
+        let output = Command::new(&launcher).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"original\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn exact_launcher_exports_pinned_roots_and_never_uses_a_decoy_executable() {
+        if !run_in_isolated_process(
+            "exact_launcher_exports_pinned_roots_and_never_uses_a_decoy_executable",
+        ) {
+            return;
+        }
         let root = fixture("launch");
         let base = root.join("profile store's €");
         let recipes = root.join("recipes' & tools");
@@ -414,6 +512,11 @@ mod tests {
 
     #[test]
     fn refresh_upgrades_legacy_without_clobbering_it_and_rebinds_only_owned_script() {
+        if !run_in_isolated_process(
+            "refresh_upgrades_legacy_without_clobbering_it_and_rebinds_only_owned_script",
+        ) {
+            return;
+        }
         let root = fixture("refresh");
         let base = root.join("store");
         let apps = root.join("apps");
