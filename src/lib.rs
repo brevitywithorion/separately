@@ -13,6 +13,7 @@ mod badge;
 mod docs;
 mod platform;
 mod probe;
+mod profile_purge;
 mod profile_template;
 mod recipes;
 mod tray;
@@ -1472,80 +1473,11 @@ pub fn add_profile(
     Ok(dir)
 }
 
-/// Verifies that `dir` may be purged: its resolved target must be strictly
-/// inside the managed profiles root, and nothing may be running from it.
-/// There is no override; purge never deletes outside the root.
-fn purge_guard(base: &Path, dir: &Path) -> Result<(), Failure> {
-    if fs::symlink_metadata(dir).is_err() {
-        return Ok(());
-    }
-    let root_path = base.join("profiles");
-    let root = match fs::canonicalize(&root_path) {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(Failure::IsolationBreachRisk {
-                path: root_path,
-                why: format!("managed profiles root cannot be resolved: {e}"),
-            });
-        }
-    };
-    let target = match fs::canonicalize(dir) {
-        Ok(t) => t,
-        Err(e) => {
-            return Err(Failure::IsolationBreachRisk {
-                path: dir.to_path_buf(),
-                why: format!("target cannot be resolved: {e}"),
-            });
-        }
-    };
-    if !target.starts_with(&root) || target == root {
-        return Err(Failure::IsolationBreachRisk {
-            path: dir.to_path_buf(),
-            why: format!(
-                "resolves outside {} (to {})",
-                root.display(),
-                target.display()
-            ),
-        });
-    }
-    let app = dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let profile = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let pids = locked_pids(base, &app, &profile);
-    if !pids.is_empty() {
-        return Err(Failure::ProfileLocked {
-            profile: dir.to_path_buf(),
-            pids,
-        });
-    }
-    Ok(())
-}
-
-/// Deletes a profile directory that purge_guard has already verified. A link
-/// is unlinked, never followed; a real directory is removed recursively.
-fn purge_dir(dir: &Path) -> std::io::Result<()> {
-    let md = fs::symlink_metadata(dir)?;
-    if md.file_type().is_symlink() {
-        #[cfg(windows)]
-        {
-            return fs::remove_dir(dir).or_else(|_| fs::remove_file(dir));
-        }
-        #[cfg(not(windows))]
-        {
-            return fs::remove_file(dir);
-        }
-    }
-    fs::remove_dir_all(dir)
-}
-
 pub fn remove_profile(base: &Path, app: &str, profile: &str, purge: bool) -> Result<(), Failure> {
-    let _lock = StoreLock::acquire(base)?;
+    let store = StoreLock::acquire(base)?;
+    // A store selected by an alias is fine. Resolve it once using the actual
+    // catalog lease, never by interpreting a redirected `profiles` as the root.
+    let base = store.root();
     let previous = load_store(base)?;
     let key = (app.to_string(), profile.to_string());
     if !previous.contains_key(&key) {
@@ -1553,21 +1485,35 @@ pub fn remove_profile(base: &Path, app: &str, profile: &str, purge: bool) -> Res
     }
     let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
     let dir = profile_dir(base, app, profile);
-    if purge {
-        purge_guard(base, &dir)?;
+    let checked = profile_purge::Guard::capture(base, app, profile);
+    let checked = if purge { Some(checked?) } else { checked.ok() };
+    if purge && checked.as_ref().is_some_and(profile_purge::Guard::present) {
+        let pids = locked_pids(base, app, profile);
+        if !pids.is_empty() {
+            return Err(Failure::ProfileLocked { profile: dir, pids });
+        }
     }
     let recipe = find_recipe(app)?;
     let mut next = previous.clone();
     next.remove(&key);
     save_store(base, &next)?;
-    platform::remove_launcher(base, &dir, &recipe, profile);
-    if purge && fs::symlink_metadata(&dir).is_ok() {
-        if let Err(e) = purge_dir(&dir) {
-            let _ = save_store(base, &previous);
-            return Err(Failure::PartialSetupRolledBack {
-                step: "purge".into(),
-                source: e.to_string(),
-            });
+    if let Some(checked) = checked {
+        if let Err(f) = checked.revalidate() {
+            save_store(base, &previous)?;
+            return Err(f);
+        }
+        if checked.present() {
+            platform::remove_launcher(base, &dir, &recipe, profile);
+        }
+        if purge {
+            match checked.erase() {
+                Ok(()) => (),
+                Err(profile_purge::EraseError::Unchanged(f)) => {
+                    save_store(base, &previous)?;
+                    return Err(f);
+                }
+                Err(profile_purge::EraseError::Quarantined(f)) => return Err(f),
+            }
         }
     }
     Ok(())

@@ -1,5 +1,6 @@
 use crate::config_unlink::{
-    inspect, refuse, regular_identity, remove_leaf, same_regular_file, scratch_dir, FileIdentity,
+    inspect, refuse, regular_identity, remove_leaf, same_link_destination, same_regular_file,
+    scratch_dir, FileIdentity,
 };
 use crate::Failure;
 use std::fs;
@@ -119,19 +120,19 @@ impl Edit {
         let (same, kind) = match &original {
             Leaf::Missing => (false, Kind::Symlink),
             Leaf::Symlink(dest) => {
-                if previous != Some(dest) {
+                if !previous.is_some_and(|registered| same_link_destination(dest, registered)) {
                     return Err(refuse(
                         &target,
                         "an existing symbolic link is not registered to this profile",
                     ));
                 }
-                if dest != &source && !replace {
+                if !same_link_destination(dest, &source) && !replace {
                     return Err(refuse(
                         &target,
                         "already exists and differs; pass --replace",
                     ));
                 }
-                (dest == &source, Kind::Symlink)
+                (same_link_destination(dest, &source), Kind::Symlink)
             }
             Leaf::File(_)
                 if previous == Some(source.as_path()) && same_regular_file(&target, &source) =>
@@ -244,7 +245,9 @@ impl Edit {
             Kind::Hardlink => {
                 matches!(leaf, Leaf::File(_)) && same_regular_file(&self.target, &self.source)
             }
-            Kind::Symlink => leaf == Leaf::Symlink(self.source.clone()),
+            Kind::Symlink => {
+                matches!(leaf, Leaf::Symlink(found) if same_link_destination(&found, &self.source))
+            }
         };
         if !valid {
             return Err(refuse(
@@ -263,7 +266,8 @@ impl Edit {
             let expected = if self.kind == Kind::Hardlink {
                 same_regular_file(&self.target, &dir.join("prepared"))
             } else {
-                fs::read_link(&self.target).is_ok_and(|found| found == self.source)
+                fs::read_link(&self.target)
+                    .is_ok_and(|found| same_link_destination(&found, &self.source))
             };
             if !expected {
                 return Err(io::Error::other("profile file changed during rollback"));

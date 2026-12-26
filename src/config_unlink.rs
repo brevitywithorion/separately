@@ -18,7 +18,7 @@ fn unlink_error(e: io::Error) -> Failure {
     }
 }
 
-fn redirected(md: &fs::Metadata) -> bool {
+pub(crate) fn redirected(md: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -43,11 +43,7 @@ pub(crate) fn regular_identity(path: &Path) -> Option<FileIdentity> {
 #[cfg(windows)]
 pub(crate) fn regular_identity(path: &Path) -> Option<FileIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-    };
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let file = fs::OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -57,6 +53,16 @@ pub(crate) fn regular_identity(path: &Path) -> Option<FileIdentity> {
     if !md.is_file() || redirected(&md) {
         return None;
     }
+    windows_file_identity(&file)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(file: &fs::File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the live File owns the handle; info has the exact FileIdInfo layout.
     unsafe {
@@ -85,6 +91,48 @@ pub(crate) fn regular_identity(_path: &Path) -> Option<FileIdentity> {
 
 pub(crate) fn same_regular_file(a: &Path, b: &Path) -> bool {
     regular_identity(a).is_some_and(|id| regular_identity(b) == Some(id))
+}
+
+// Windows read_link can return a DOS or UNC presentation path for an
+// absolute link whose registered source was returned by canonicalize as a
+// verbatim path. Compare namespace spelling without following the link.
+pub(crate) fn same_link_destination(actual: &Path, expected: &Path) -> bool {
+    if actual == expected {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut a = actual.components();
+        let mut b = expected.components();
+        let prefix = match (a.next(), b.next()) {
+            (Some(Component::Prefix(a)), Some(Component::Prefix(b))) => {
+                match (a.kind(), b.kind()) {
+                    (
+                        Prefix::Disk(x) | Prefix::VerbatimDisk(x),
+                        Prefix::Disk(y) | Prefix::VerbatimDisk(y),
+                    ) => x.eq_ignore_ascii_case(&y),
+                    (
+                        Prefix::UNC(x, a) | Prefix::VerbatimUNC(x, a),
+                        Prefix::UNC(y, b) | Prefix::VerbatimUNC(y, b),
+                    ) => x == y && a == b,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        // Never widen equivalence to relative paths, device namespaces, or
+        // path normalization through parent/current-directory components.
+        prefix
+            && a.next() == Some(Component::RootDir)
+            && b.next() == Some(Component::RootDir)
+            && a.clone().all(|part| matches!(part, Component::Normal(_)))
+            && a.eq(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 // Check every parent from the selected store, never using a redirected profile
@@ -127,7 +175,7 @@ pub(crate) fn present_owned(
         return Ok(false);
     };
     let owned = if md.is_symlink() {
-        fs::read_link(target).map_err(unlink_error)? == source
+        same_link_destination(&fs::read_link(target).map_err(unlink_error)?, source)
     } else {
         md.is_file() && !redirected(&md) && same_regular_file(target, source)
     };
@@ -361,4 +409,29 @@ mod tests {
         assert_eq!(fs::read_dir(&lab).unwrap().count(), 4);
         fs::remove_dir_all(lab).unwrap();
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn registered_windows_symlink_compares_exact_dos_or_unc_spelling_without_resolving() {
+    assert!(same_link_destination(
+        Path::new(r"C:\shared\file.json"),
+        Path::new(r"\\?\C:\shared\file.json")
+    ));
+    assert!(same_link_destination(
+        Path::new(r"\\host\share\file.json"),
+        Path::new(r"\\?\UNC\host\share\file.json")
+    ));
+    assert!(!same_link_destination(
+        Path::new(r"C:\shared\unrelated.json"),
+        Path::new(r"\\?\C:\shared\file.json")
+    ));
+    assert!(!same_link_destination(
+        Path::new(r"C:shared\file.json"),
+        Path::new(r"\\?\C:\shared\file.json")
+    ));
+    assert!(!same_link_destination(
+        Path::new(r"\\.\C:\shared\file.json"),
+        Path::new(r"\\?\C:\shared\file.json")
+    ));
 }

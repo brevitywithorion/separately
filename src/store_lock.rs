@@ -138,6 +138,10 @@ impl StoreLock {
         Self::acquire_until(base, Instant::now() + Duration::from_secs(10))
     }
 
+    pub(super) fn root(&self) -> &Path {
+        self.path.parent().expect("store lease has a root")
+    }
+
     fn acquire_until(base: &Path, deadline: Instant) -> Result<Self, Failure> {
         let lock_error = |e: io::Error| Failure::PartialSetupRolledBack {
             step: "store lease".into(),

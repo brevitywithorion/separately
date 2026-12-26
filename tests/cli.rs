@@ -679,3 +679,115 @@ fn unlink_removes_only_the_original_registered_symlink_including_broken_links() 
     assert!(std::fs::symlink_metadata(&target).is_err());
     assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn purge_refuses_redirected_profiles_root_without_touching_catalog_or_foreign_bytes() {
+    let base = home("purge-redirected-root");
+    let foreign = home("purge-redirected-root-outside");
+    let out = call(&base, &["add", "cursor", "alpha"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let profiles = base.join("profiles");
+    let owned = base.join("profiles-before-test");
+    std::fs::write(
+        profiles
+            .join("cursor")
+            .join("alpha")
+            .join("data")
+            .join("owner.txt"),
+        b"registered owner",
+    )
+    .unwrap();
+    std::fs::rename(&profiles, &owned).unwrap();
+    let outside = foreign.join("cursor").join("alpha");
+    std::fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("outside.txt");
+    std::fs::write(&sentinel, b"unrelated profile").unwrap();
+    link_dir(&foreign, &profiles);
+    let catalog = std::fs::read(base.join("profiles.json")).unwrap();
+
+    let refused = call(&base, &["remove", "cursor", "alpha", "--purge"]);
+    assert_eq!(code(&refused), 21, "{}", stderr(&refused));
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated profile");
+    assert_eq!(std::fs::read(base.join("profiles.json")).unwrap(), catalog);
+    assert!(owned
+        .join("cursor")
+        .join("alpha")
+        .join("data")
+        .join("owner.txt")
+        .is_file());
+
+    let drop_entry = call(&base, &["remove", "cursor", "alpha"]);
+    assert_eq!(code(&drop_entry), 0, "{}", stderr(&drop_entry));
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated profile");
+    assert!(profiles.symlink_metadata().is_ok());
+    assert!(separately::load_store(&base).unwrap().is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn purge_refuses_even_an_in_store_app_redirect_and_preserves_both_profiles() {
+    let base = home("purge-redirected-app");
+    assert_eq!(code(&call(&base, &["add", "cursor", "same"])), 0);
+    assert_eq!(code(&call(&base, &["add", "vscode", "same"])), 0);
+    let profiles = base.join("profiles");
+    let archived = profiles.join("original-cursor");
+    std::fs::rename(profiles.join("cursor"), &archived).unwrap();
+    link_dir(&profiles.join("vscode"), &profiles.join("cursor"));
+    let untouched = profiles
+        .join("vscode")
+        .join("same")
+        .join("data")
+        .join("sentinel.txt");
+    std::fs::write(&untouched, b"vscode account").unwrap();
+    let catalog = std::fs::read(base.join("profiles.json")).unwrap();
+    let refused = call(&base, &["remove", "cursor", "same", "--purge"]);
+    assert_eq!(code(&refused), 21, "{}", stderr(&refused));
+    assert_eq!(std::fs::read(untouched).unwrap(), b"vscode account");
+    assert_eq!(std::fs::read(base.join("profiles.json")).unwrap(), catalog);
+    assert!(archived.join("same").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn safely_purges_regular_profile_and_never_follows_its_nested_redirect() {
+    let base = home("purge-regular-tree");
+    let outside = home("purge-regular-tree-outside");
+    assert_eq!(code(&call(&base, &["add", "cursor", "alpha"])), 0);
+    assert_eq!(code(&call(&base, &["add", "cursor", "beta"])), 0);
+    let data = base
+        .join("profiles")
+        .join("cursor")
+        .join("alpha")
+        .join("data");
+    std::fs::write(data.join("ordinary.txt"), b"alpha data").unwrap();
+    let sentinel = outside.join("not-ours.txt");
+    std::fs::write(&sentinel, b"outside data").unwrap();
+    link_dir(&outside, &data.join("nested-junction"));
+    let success = call(&base, &["remove", "cursor", "alpha", "--purge"]);
+    assert_eq!(code(&success), 0, "{}", stderr(&success));
+    assert!(!data.exists());
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"outside data");
+    let catalog = separately::load_store(&base).unwrap();
+    assert!(catalog.contains_key(&("cursor".to_string(), "beta".to_string())));
+    assert_eq!(catalog.len(), 1);
+    assert!(!std::fs::read_dir(&base).unwrap().flatten().any(|v| v
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".separately-purge-")));
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_accepts_the_explicit_store_alias_but_not_redirected_managed_children() {
+    let base = home("purge-owned-alias");
+    let alias = home("purge-owned-alias-name");
+    std::fs::remove_dir(&alias).unwrap();
+    link_dir(&base, &alias);
+    assert_eq!(code(&call(&alias, &["add", "cursor", "alpha"])), 0);
+    let removed = call(&alias, &["remove", "cursor", "alpha", "--purge"]);
+    assert_eq!(code(&removed), 0, "{}", stderr(&removed));
+    assert!(alias.symlink_metadata().unwrap().is_symlink());
+    assert!(!base.join("profiles").join("cursor").join("alpha").exists());
+    assert!(separately::load_store(&base).unwrap().is_empty());
+}
