@@ -790,6 +790,9 @@ fn refresh_legacy_menu_preserves_data_and_never_adopts_an_unowned_launcher() {
     active.try_lock().unwrap();
     assert_eq!(refresh().status.code(), Some(30));
     assert!(!entry.exists());
+    // End our fixture-owned lock explicitly; a concurrent subprocess fork may
+    // still hold a transient descriptor even though this File is closed.
+    active.unlock().unwrap();
     drop(active);
 
     let redirected = lab.join("redirected-data");

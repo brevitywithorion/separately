@@ -318,6 +318,9 @@ fn legacy_refresh_keeps_profile_bytes_and_refuses_busy_or_redirected_data() {
     assert_eq!(code(&refused), 30, "{}", stderr(&refused));
     assert!(!registration.exists());
     assert!(!original.exists());
+    // End our fixture-owned lock explicitly; a concurrent subprocess fork may
+    // still hold a transient descriptor even though this File is closed.
+    active.unlock().unwrap();
     drop(active);
 
     let detached = base.join("detached-data");

@@ -7,7 +7,7 @@ use std::process::Command;
 mod config_link;
 mod config_unlink;
 mod store_lock;
-use store_lock::StoreLock;
+use store_lock::{ExclusiveLease, StoreLock};
 
 mod badge;
 mod docs;
@@ -1236,7 +1236,11 @@ fn pid_alive(pid: u32) -> bool {
 /// An OS-owned lock protects launch and removal, even before a launcher has
 /// published its PID. Keep the file outside the profile directory so purge
 /// cannot detach the locked inode from the next launcher.
-fn profile_lifecycle_lock(base: &Path, app: &str, profile: &str) -> Result<fs::File, Failure> {
+fn profile_lifecycle_lock(
+    base: &Path,
+    app: &str,
+    profile: &str,
+) -> Result<ExclusiveLease, Failure> {
     slug_profile(app)?;
     slug_profile(profile)?;
     let parent = base.join("lifecycle-locks").join(app);
@@ -1254,7 +1258,7 @@ fn profile_lifecycle_lock(base: &Path, app: &str, profile: &str) -> Result<fs::F
         .open(parent.join(profile))
         .map_err(lock_error)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(ExclusiveLease::from_locked(file)),
         Err(fs::TryLockError::WouldBlock) => Err(Failure::ProfileLocked {
             profile: profile_path,
             pids: locked_pids(base, app, profile),
@@ -1268,7 +1272,7 @@ pub struct ProfileRun {
     base: PathBuf,
     app: String,
     profile: String,
-    _lock: fs::File,
+    _lock: ExclusiveLease,
 }
 
 impl ProfileRun {
@@ -1297,7 +1301,8 @@ impl ProfileRun {
 
 impl Drop for ProfileRun {
     fn drop(&mut self) {
-        // Drop still holds the OS lock. No other new launcher can publish here.
+        // End the legacy PID marker while holding the lifecycle lease. The
+        // field then explicitly unlocks after all profile work has stopped.
         let _ = unlock_profile(&self.base, &self.app, &self.profile);
     }
 }
