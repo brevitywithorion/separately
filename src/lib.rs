@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod config_link;
 mod config_unlink;
 mod store_lock;
 use store_lock::StoreLock;
@@ -2563,90 +2564,6 @@ fn clean_rel(rel: &str) -> Option<PathBuf> {
     }
 }
 
-fn remove_link(target: &Path) -> std::io::Result<()> {
-    let md = fs::symlink_metadata(target)?;
-    if md.file_type().is_symlink() {
-        #[cfg(windows)]
-        {
-            return fs::remove_dir(target).or_else(|_| fs::remove_file(target));
-        }
-        #[cfg(not(windows))]
-        {
-            return fs::remove_file(target);
-        }
-    }
-    if md.is_dir() {
-        fs::remove_dir_all(target)
-    } else {
-        fs::remove_file(target)
-    }
-}
-
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_file(_a: &Path, _b: &Path) -> bool {
-    false
-}
-
-fn link_one(source: &Path, target: &Path, mode: &mut Option<String>) -> Result<(), Failure> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(source, target).map_err(|e| {
-            Failure::PartialSetupRolledBack {
-                step: "link".into(),
-                source: e.to_string(),
-            }
-        })?;
-        *mode = Some("symlink".into());
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        match std::os::windows::fs::symlink_file(source, target) {
-            Ok(()) => {
-                *mode = Some("symlink".into());
-                Ok(())
-            }
-            Err(e) if e.raw_os_error() == Some(1314) => {
-                if source.is_dir() {
-                    return Err(Failure::EnvUnsupported {
-                        missing: "directory symlinks need Developer Mode or elevation".into(),
-                        fix: "enable Developer Mode, or unlink --copy".into(),
-                    });
-                }
-                std::fs::hard_link(source, target).map_err(|e| {
-                    Failure::PartialSetupRolledBack {
-                        step: "link".into(),
-                        source: e.to_string(),
-                    }
-                })?;
-                *mode = Some("hardlink".into());
-                Ok(())
-            }
-            Err(e) => Err(Failure::PartialSetupRolledBack {
-                step: "link".into(),
-                source: e.to_string(),
-            }),
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (source, target, mode);
-        Err(Failure::EnvUnsupported {
-            missing: "no symlinks on this platform".into(),
-            fix: "use macOS, Linux or Windows".into(),
-        })
-    }
-}
-
 pub struct LinkOptions<'a> {
     pub names: &'a [String],
     pub source: Option<&'a Path>,
@@ -2662,140 +2579,96 @@ pub fn link_profile(
 ) -> Result<(Vec<String>, bool), Failure> {
     let recipe = find_recipe(app)?;
     let _lock = StoreLock::acquire(base)?;
-    let previous = load_store(base)?;
+    let mut next = load_store(base)?;
     let key = (app.to_string(), profile.to_string());
-    let Some(entry) = previous.get(&key) else {
-        return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));
-    };
-    let data = profile_dir(base, app, profile).join("data");
-    if !data.is_dir() {
-        return Err(invalid(
-            "profile",
-            0,
-            format!("no profile data dir for {app}/{profile}"),
-        ));
+    let entry = next
+        .get(&key)
+        .ok_or_else(|| invalid("profile", 0, format!("no profile {app}/{profile}")))?;
+    let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
+    let pids = locked_pids(base, app, profile);
+    if !pids.is_empty() {
+        return Err(Failure::ProfileLocked {
+            profile: profile_dir(base, app, profile),
+            pids,
+        });
     }
-    let names: Vec<String> = if opts.names.is_empty() {
+    let names = if opts.names.is_empty() {
         recipe.shareable_paths.clone()
     } else {
         opts.names.to_vec()
     };
     if names.is_empty() {
-        return Err(invalid(
-            "share",
-            0,
-            "no shareable paths to link".to_string(),
-        ));
+        return Err(invalid("share", 0, "no shareable paths to link"));
     }
-    let source_root = match opts.source {
-        Some(s) => s.to_path_buf(),
-        None => base.join("shared").join(app),
-    };
-    if !source_root.is_dir() {
-        return Err(invalid(
-            "source",
-            0,
-            format!("{} is not a directory", source_root.display()),
-        ));
-    }
-    let canonical_source_root =
-        fs::canonicalize(&source_root).map_err(|e| Failure::PartialSetupRolledBack {
-            step: "link".into(),
-            source: e.to_string(),
+    let source_root = opts
+        .source
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base.join("shared").join(app));
+    let source_root = fs::canonicalize(&source_root)
+        .ok()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| {
+            invalid(
+                "source",
+                0,
+                format!("{} is not a readable directory", source_root.display()),
+            )
         })?;
-    let mut created: Vec<PathBuf> = vec![];
-    let mut links = entry.links.clone();
-    let mut mode: Option<String> = entry.link_mode.clone();
-    let mut failure: Option<Failure> = None;
+    let data = profile_dir(base, app, profile).join("data");
+    config_link::verify_data_directory(base, &data)?;
+    let mut edits = Vec::new();
     for name in &names {
-        let step = (|| -> Result<(), Failure> {
-            let Some(rel) = clean_rel(name) else {
-                return Err(Failure::IsolationBreachRisk {
-                    path: data.join(name),
-                    why: format!("'{name}' is not a safe relative path"),
-                });
-            };
-            if is_auth_path(&recipe, name) && !opts.unsafe_allow_auth {
-                return Err(Failure::IsolationBreachRisk {
-                    path: data.join(name),
-                    why: format!("'{name}' is an auth or session path (--unsafe-allow-auth)"),
-                });
-            }
-            let source = source_root.join(&rel);
-            if !source.exists() {
-                return Err(invalid(
-                    "share",
-                    0,
-                    format!("{} does not exist", source.display()),
-                ));
-            }
-            let canonical =
-                fs::canonicalize(&source).map_err(|e| Failure::PartialSetupRolledBack {
-                    step: "link".into(),
-                    source: e.to_string(),
-                })?;
-            if !canonical.starts_with(&canonical_source_root) {
-                return Err(Failure::IsolationBreachRisk {
-                    path: source,
-                    why: "resolves outside the source directory".to_string(),
-                });
-            }
-            let target = data.join(&rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| Failure::PartialSetupRolledBack {
-                    step: "link".into(),
-                    source: e.to_string(),
-                })?;
-            }
-            if fs::symlink_metadata(&target).is_ok() {
-                let same = fs::read_link(&target).map(|t| t == source).unwrap_or(false);
-                if !same {
-                    if !opts.replace {
-                        return Err(Failure::IsolationBreachRisk {
-                            path: target,
-                            why: "already exists and differs; pass --replace".to_string(),
-                        });
-                    }
-                    remove_link(&target).map_err(|e| Failure::PartialSetupRolledBack {
-                        step: "link".into(),
-                        source: e.to_string(),
-                    })?;
-                } else {
-                    links.insert(name.clone(), source.to_string_lossy().into_owned());
-                    return Ok(());
-                }
-            }
-            link_one(&source, &target, &mut mode)?;
-            created.push(target);
-            links.insert(name.clone(), source.to_string_lossy().into_owned());
-            Ok(())
-        })();
-        if let Err(f) = step {
-            failure = Some(f);
-            break;
+        let rel = clean_rel(name)
+            .ok_or_else(|| config_unlink::refuse(&data.join(name), "not a safe relative path"))?;
+        let target = data.join(&rel);
+        if !opts.unsafe_allow_auth && is_auth_path(&recipe, name) {
+            return Err(config_unlink::refuse(
+                &target,
+                "auth or session path (--unsafe-allow-auth)",
+            ));
         }
-    }
-    if let Some(f) = failure {
-        for t in &created {
-            let _ = remove_link(t);
+        let source = fs::canonicalize(source_root.join(&rel)).map_err(|e| {
+            invalid(
+                "share",
+                0,
+                format!("{}: {e}", source_root.join(&rel).display()),
+            )
+        })?;
+        let source_rel = source
+            .strip_prefix(&source_root)
+            .map_err(|_| config_unlink::refuse(&source, "resolves outside the source directory"))?;
+        if !opts.unsafe_allow_auth
+            && (is_auth_path(&recipe, name) || is_auth_path(&recipe, &source_rel.to_string_lossy()))
+        {
+            return Err(config_unlink::refuse(
+                &target,
+                "auth or session path (--unsafe-allow-auth)",
+            ));
         }
-        return Err(f);
+        edits.push(config_link::Edit::plan(
+            base,
+            target,
+            source,
+            entry.links.get(name).map(Path::new),
+            opts.replace,
+        )?);
     }
-    let mut next = previous.clone();
-    if let Some(e) = next.get_mut(&key) {
-        e.links = links;
-        e.link_mode = mode.clone();
-    }
-    if let Err(f) = save_store(base, &next) {
-        for t in &created {
-            let _ = remove_link(t);
+    config_link::validate_relationships(&edits, &data)?;
+    let hardlink = config_link::apply(base, &mut edits, |edits| {
+        let entry = next.get_mut(&key).expect("validated catalog entry");
+        for (name, edit) in names.iter().zip(edits) {
+            entry
+                .links
+                .insert(name.clone(), edit.source().to_string_lossy().into_owned());
         }
-        return Err(Failure::PartialSetupRolledBack {
-            step: "link".into(),
-            source: f.to_string(),
-        });
-    }
-    Ok((names, mode.as_deref() == Some("hardlink")))
+        if edits.iter().any(config_link::Edit::is_hardlink) {
+            entry.link_mode = Some("hardlink".into());
+        } else if entry.link_mode.is_none() {
+            entry.link_mode = Some("symlink".into());
+        }
+        save_store(base, &next)
+    })?;
+    Ok((names, hardlink))
 }
 
 pub fn unlink_profile(
@@ -2908,7 +2781,7 @@ pub fn diff_profile(base: &Path, app: &str, profile: &str, json: bool) -> Result
                     }
                 } else if !source.exists() {
                     "missing_in_source"
-                } else if same_file(&target, &source) {
+                } else if config_unlink::same_regular_file(&target, &source) {
                     "linked"
                 } else {
                     let pb = fs::read(&target).unwrap_or_default();

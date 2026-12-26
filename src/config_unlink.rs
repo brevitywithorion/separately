@@ -31,66 +31,65 @@ fn redirected(md: &fs::Metadata) -> bool {
     }
 }
 
+pub(crate) type FileIdentity = (u64, u64, u64);
+
 #[cfg(unix)]
-fn same_regular_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn regular_identity(path: &Path) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    let md = fs::symlink_metadata(path).ok()?;
+    md.is_file().then_some((md.dev(), md.ino(), 0))
 }
 
 #[cfg(windows)]
-fn same_regular_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn regular_identity(path: &Path) -> Option<FileIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
     };
-    fn identity(path: &Path) -> Option<(u64, [u8; 16])> {
-        let file = fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(path)
-            .ok()?;
-        let md = file.metadata().ok()?;
-        if !md.is_file() || redirected(&md) {
-            return None;
-        }
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: the live File owns the handle; info has the exact FileIdInfo layout.
-        unsafe {
-            GetFileInformationByHandleEx(
-                HANDLE(file.as_raw_handle()),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            )
-        }
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
         .ok()?;
-        (info.FileId.Identifier != [0; 16])
-            .then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+    let md = file.metadata().ok()?;
+    if !md.is_file() || redirected(&md) {
+        return None;
     }
-    match (identity(a), identity(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the live File owns the handle; info has the exact FileIdInfo layout.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
     }
+    .ok()?;
+    let bytes = info.FileId.Identifier;
+    (bytes != [0; 16]).then(|| {
+        (
+            info.VolumeSerialNumber,
+            u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes")),
+            u64::from_le_bytes(bytes[8..].try_into().expect("eight bytes")),
+        )
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn same_regular_file(_a: &Path, _b: &Path) -> bool {
-    false
+pub(crate) fn regular_identity(_path: &Path) -> Option<FileIdentity> {
+    None
+}
+
+pub(crate) fn same_regular_file(a: &Path, b: &Path) -> bool {
+    regular_identity(a).is_some_and(|id| regular_identity(b) == Some(id))
 }
 
 // Check every parent from the selected store, never using a redirected profile
 // data directory or intermediate directory to reach a registered leaf.
-pub(crate) fn present_owned(
-    base: &Path,
-    target: &Path,
-    source: &Path,
-    copy: bool,
-) -> Result<bool, Failure> {
+pub(crate) fn inspect(base: &Path, target: &Path) -> Result<Option<fs::Metadata>, Failure> {
     let rel = target
         .strip_prefix(base)
         .map_err(|_| refuse(target, "outside the active store"))?;
@@ -100,32 +99,86 @@ pub(crate) fn present_owned(
         current.push(part);
         let md = match fs::symlink_metadata(&current) {
             Ok(md) => md,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(unlink_error(e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(Failure::PartialSetupRolledBack {
+                    step: "inspect managed config path".into(),
+                    source: e.to_string(),
+                })
+            }
         };
-        if components.peek().is_some() {
-            if redirected(&md) || !md.is_dir() {
-                return Err(refuse(&current, "parent is redirected or not a directory"));
-            }
-        } else {
-            let owned = if md.is_symlink() {
-                fs::read_link(&current).map_err(unlink_error)? == source
-            } else {
-                md.is_file() && !redirected(&md) && same_regular_file(&current, source)
-            };
-            if !owned {
-                return Err(refuse(
-                    target,
-                    "no longer matches the registered shared file",
-                ));
-            }
-            if copy && !fs::metadata(target).map_err(unlink_error)?.is_file() {
-                return Err(refuse(target, "--copy requires a regular shared file"));
-            }
-            return Ok(true);
+        if components.peek().is_none() {
+            return Ok(Some(md));
+        }
+        if redirected(&md) || !md.is_dir() {
+            return Err(refuse(&current, "parent is redirected or not a directory"));
         }
     }
     Err(refuse(target, "not a file inside the store"))
+}
+
+pub(crate) fn present_owned(
+    base: &Path,
+    target: &Path,
+    source: &Path,
+    copy: bool,
+) -> Result<bool, Failure> {
+    let Some(md) = inspect(base, target)? else {
+        return Ok(false);
+    };
+    let owned = if md.is_symlink() {
+        fs::read_link(target).map_err(unlink_error)? == source
+    } else {
+        md.is_file() && !redirected(&md) && same_regular_file(target, source)
+    };
+    if !owned {
+        return Err(refuse(
+            target,
+            "no longer matches the registered shared file",
+        ));
+    }
+    if copy && !fs::metadata(target).map_err(unlink_error)?.is_file() {
+        return Err(refuse(target, "--copy requires a regular shared file"));
+    }
+    Ok(true)
+}
+
+pub(crate) fn scratch_dir(parent: &Path, action: &str) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    for _ in 0..128 {
+        let path = parent.join(format!(
+            ".separately-{action}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other(
+        "cannot reserve a private config staging directory",
+    ))
+}
+
+pub(crate) fn remove_leaf(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
 }
 
 pub(crate) struct Edit {
@@ -150,39 +203,13 @@ impl Edit {
     }
 
     fn prepare(&mut self, copy: bool) -> Result<(), Failure> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let parent = self.target.parent().expect("validated file inside store");
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        for _ in 0..128 {
-            let path = parent.join(format!(
-                ".separately-unlink-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match builder.create(&path) {
-                Ok(()) => {
-                    self.scratch = Some(path);
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(unlink_error(e)),
-            }
-        }
-        let path = self
-            .scratch
-            .as_ref()
-            .ok_or_else(|| unlink_error(io::Error::other("cannot stage unlink")))?;
+        let path = scratch_dir(parent, "unlink").map_err(unlink_error)?;
+        self.scratch = Some(path.clone());
         if copy {
             // The staging directory is exclusively ours; the staged copy is
             // published without overwriting any unexpected leaf.
-            let name = store_lock::stage_file(path, "copy", &[]).map_err(unlink_error)?;
+            let name = store_lock::stage_file(&path, "copy", &[]).map_err(unlink_error)?;
             self.staged_copy = Some(name.clone());
             let mut input = fs::File::open(&self.target).map_err(unlink_error)?;
             let mut output = fs::OpenOptions::new()
@@ -245,20 +272,7 @@ impl Edit {
             // Owned leaves are only symlinks or confirmed hardlinks. Never
             // recursively remove a path moved from profile data.
             let previous = scratch.join("previous");
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::FileTypeExt;
-                if fs::symlink_metadata(&previous)?
-                    .file_type()
-                    .is_symlink_dir()
-                {
-                    fs::remove_dir(&previous)?;
-                } else {
-                    fs::remove_file(&previous)?;
-                }
-            }
-            #[cfg(not(windows))]
-            fs::remove_file(previous)?;
+            remove_leaf(&previous)?;
         }
         if let Some(copy) = &self.staged_copy {
             fs::remove_file(copy)?;

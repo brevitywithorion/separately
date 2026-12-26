@@ -184,3 +184,141 @@ fn purge_deletes_the_profile_but_not_the_shared_source() {
         "the external shared source is untouched"
     );
 }
+
+#[test]
+fn replace_keeps_first_original_when_any_later_source_is_missing() {
+    let h = home("replace-batch");
+    let src = home("replace-batch-src");
+    assert_eq!(code(&call(&h, &["add", "cursor", "batch"])), 0);
+    let data = h.join("profiles/cursor/batch/data");
+    let target = data.join("settings.json");
+    fs::write(&target, b"profile's original").unwrap();
+    fs::write(src.join("settings.json"), b"shared value").unwrap();
+    let before = fs::read(h.join("profiles.json")).unwrap();
+    let refused = link(
+        &h,
+        "batch",
+        "settings.json,missing.json",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&refused), 12, "{refused:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"profile's original");
+    assert_eq!(fs::read(h.join("profiles.json")).unwrap(), before);
+    assert!(!data.join("missing.json").exists());
+    fs::write(src.join("missing.json"), b"now valid").unwrap();
+    let valid = link(
+        &h,
+        "batch",
+        "settings.json,missing.json",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&valid), 0, "{valid:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"shared value");
+    assert_eq!(fs::read(data.join("missing.json")).unwrap(), b"now valid");
+    assert_eq!(
+        fs::read(src.join("settings.json")).unwrap(),
+        b"shared value"
+    );
+    assert!(!fs::read_dir(&data).unwrap().flatten().any(|v| v
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".separately-link-")));
+}
+
+#[test]
+fn link_refuses_live_profiles_and_overlapping_targets() {
+    let h = home("link-scoped");
+    let src = home("link-scoped-src");
+    assert_eq!(code(&call(&h, &["add", "cursor", "busy"])), 0);
+    let data = h.join("profiles/cursor/busy/data");
+    fs::create_dir(src.join("example")).unwrap();
+    fs::write(src.join("example/settings.json"), b"shared value").unwrap();
+    let hold = separately::ProfileRun::acquire(&h, "cursor", "busy").unwrap();
+    let busy = link(
+        &h,
+        "busy",
+        "example/settings.json",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&busy), 30, "{busy:?}");
+    drop(hold);
+    let both = link(
+        &h,
+        "busy",
+        "example,example/settings.json",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&both), 21, "{both:?}");
+    assert!(!data.join("example").exists());
+    let valid = link(
+        &h,
+        "busy",
+        "example/settings.json",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&valid), 0, "{valid:?}");
+}
+
+#[test]
+fn link_replace_never_removes_a_regular_directory_tree() {
+    let h = home("replace-dir");
+    let src = home("replace-dir-src");
+    assert_eq!(code(&call(&h, &["add", "cursor", "keep"])), 0);
+    let dir = h.join("profiles/cursor/keep/data/snippets");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("owner.txt"), b"user-owned").unwrap();
+    fs::create_dir(src.join("snippets")).unwrap();
+    let got = link(
+        &h,
+        "keep",
+        "snippets",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&got), 21, "{got:?}");
+    assert_eq!(fs::read(dir.join("owner.txt")).unwrap(), b"user-owned");
+}
+
+#[cfg(unix)]
+#[test]
+fn link_preserves_foreign_leaf_and_parent_links_and_screens_resolved_sources() {
+    let h = home("link-foreign");
+    let src = home("link-foreign-src");
+    let outside = home("link-foreign-outside");
+    assert_eq!(code(&call(&h, &["add", "cursor", "foreign"])), 0);
+    let data = h.join("profiles/cursor/foreign/data");
+    fs::write(outside.join("owner.txt"), b"other app").unwrap();
+    fs::write(src.join("leaf.txt"), b"shared").unwrap();
+    fs::create_dir(src.join("nested")).unwrap();
+    fs::write(src.join("nested/owner.txt"), b"shared").unwrap();
+    std::os::unix::fs::symlink(outside.join("owner.txt"), data.join("leaf.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, data.join("nested")).unwrap();
+    let before = fs::read(h.join("profiles.json")).unwrap();
+    for share in ["leaf.txt", "nested/owner.txt"] {
+        let got = link(&h, "foreign", share, src.to_str().unwrap(), &["--replace"]);
+        assert_eq!(code(&got), 21, "{got:?}");
+    }
+    assert_eq!(
+        fs::read_link(data.join("leaf.txt")).unwrap(),
+        outside.join("owner.txt")
+    );
+    assert_eq!(fs::read_link(data.join("nested")).unwrap(), outside);
+    assert_eq!(fs::read(outside.join("owner.txt")).unwrap(), b"other app");
+    fs::write(src.join("Cookies"), b"never share without explicit consent").unwrap();
+    std::os::unix::fs::symlink(src.join("Cookies"), src.join("cosmetic.json")).unwrap();
+    let alias = link(
+        &h,
+        "foreign",
+        "cosmetic.json",
+        src.to_str().unwrap(),
+        &["--replace"],
+    );
+    assert_eq!(code(&alias), 21, "{alias:?}");
+    assert!(!data.join("cosmetic.json").exists());
+    assert_eq!(fs::read(h.join("profiles.json")).unwrap(), before);
+}

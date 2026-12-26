@@ -635,7 +635,12 @@ fn unlink_refuses_redirected_parents_even_with_a_matching_hardlink() {
     let base = home("unlink-redirect");
     let add = call(&base, &["add", "vscode", "alpha"]);
     assert_eq!(code(&add), 0, "{}", stderr(&add));
-    let data = base.join("profiles/vscode/alpha/data");
+    // mklink treats forward slashes in cmd.exe arguments as switches.
+    let data = base
+        .join("profiles")
+        .join("vscode")
+        .join("alpha")
+        .join("data");
     let outside = base.join("not-profile-data");
     std::fs::create_dir(&outside).unwrap();
     let src = base.join("shared-settings.json");
