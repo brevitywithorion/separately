@@ -537,3 +537,140 @@ fn vscode_refuses_known_shared_data_overrides_without_touching_data() {
     assert_eq!(std::fs::read(sentinel).unwrap(), b"keep these bytes");
     assert!(!h.join("profiles/vscode/work/lock").exists());
 }
+
+fn register_fixture_links(base: &Path, files: &[(&str, &Path)]) {
+    let mut entries = separately::load_store(base).unwrap();
+    let p = entries.get_mut(&("vscode".into(), "alpha".into())).unwrap();
+    p.links.extend(
+        files
+            .iter()
+            .map(|(path, src)| ((*path).into(), src.to_string_lossy().into_owned())),
+    );
+    separately::save_store(base, &entries).unwrap();
+}
+
+#[test]
+fn unlink_refuses_to_delete_untracked_settings_or_replace_owned_bytes() {
+    let base = home("unlink-untracked");
+    let add = call(&base, &["add", "vscode", "alpha"]);
+    assert_eq!(code(&add), 0, "{}", stderr(&add));
+    let data = base.join("profiles/vscode/alpha/data");
+    std::fs::create_dir_all(data.join("local")).unwrap();
+    std::fs::write(data.join("local/settings.json"), b"private").unwrap();
+    for suffix in [&[][..], &["--copy"][..]] {
+        let mut cmd = vec!["unlink", "vscode", "alpha", "--share", "local"];
+        cmd.extend(suffix);
+        let result = call(&base, &cmd);
+        assert_eq!(code(&result), 21, "{}", stderr(&result));
+        assert_eq!(
+            std::fs::read(data.join("local/settings.json")).unwrap(),
+            b"private"
+        );
+    }
+    let source = base.join("shared-settings.json");
+    std::fs::write(&source, b"private").unwrap();
+    register_fixture_links(&base, &[("local/settings.json", &source)]);
+    let result = call(&base, &["unlink", "vscode", "alpha"]);
+    assert_eq!(code(&result), 21, "{}", stderr(&result));
+    assert_eq!(
+        std::fs::read(data.join("local/settings.json")).unwrap(),
+        b"private"
+    );
+    assert_eq!(std::fs::read(source).unwrap(), b"private");
+}
+
+#[test]
+fn unlink_rejects_the_entire_mixed_batch_and_stages_an_independent_copy() {
+    let base = home("unlink-managed");
+    let add = call(&base, &["add", "vscode", "alpha"]);
+    assert_eq!(code(&add), 0, "{}", stderr(&add));
+    let data = base.join("profiles/vscode/alpha/data");
+    let src = base.join("shared-settings.json");
+    std::fs::write(&src, b"shared").unwrap();
+    let target = data.join("settings.json");
+    std::fs::hard_link(&src, &target).unwrap();
+    std::fs::write(
+        data.join("settings.separately-tmp"),
+        b"legacy scratch is not ours",
+    )
+    .unwrap();
+    register_fixture_links(&base, &[("settings.json", &src)]);
+    let catalog = std::fs::read(base.join("profiles.json")).unwrap();
+    let mixed = call(
+        &base,
+        &[
+            "unlink",
+            "vscode",
+            "alpha",
+            "--share",
+            "settings.json,unregistered.json",
+            "--copy",
+        ],
+    );
+    assert_eq!(code(&mixed), 21, "{}", stderr(&mixed));
+    assert_eq!(std::fs::read(base.join("profiles.json")).unwrap(), catalog);
+    assert_eq!(std::fs::read(&target).unwrap(), b"shared");
+    let guard = separately::ProfileRun::acquire(&base, "vscode", "alpha").unwrap();
+    let busy = call(&base, &["unlink", "vscode", "alpha", "--copy"]);
+    assert_eq!(code(&busy), 30, "{}", stderr(&busy));
+    drop(guard);
+    let copied = call(&base, &["unlink", "vscode", "alpha", "--copy"]);
+    assert_eq!(code(&copied), 0, "{}", stderr(&copied));
+    assert_eq!(std::fs::read(&target).unwrap(), b"shared");
+    std::fs::write(&target, b"profile only").unwrap();
+    assert_eq!(std::fs::read(src).unwrap(), b"shared");
+    assert_eq!(
+        std::fs::read(data.join("settings.separately-tmp")).unwrap(),
+        b"legacy scratch is not ours"
+    );
+    assert!(!std::fs::read_dir(data).unwrap().flatten().any(|f| f
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".separately-unlink-")));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn unlink_refuses_redirected_parents_even_with_a_matching_hardlink() {
+    let base = home("unlink-redirect");
+    let add = call(&base, &["add", "vscode", "alpha"]);
+    assert_eq!(code(&add), 0, "{}", stderr(&add));
+    let data = base.join("profiles/vscode/alpha/data");
+    let outside = base.join("not-profile-data");
+    std::fs::create_dir(&outside).unwrap();
+    let src = base.join("shared-settings.json");
+    std::fs::write(&src, b"shared").unwrap();
+    let outside_file = outside.join("settings.json");
+    std::fs::hard_link(&src, &outside_file).unwrap();
+    link_dir(&outside, &data.join("redirect"));
+    register_fixture_links(&base, &[("redirect/settings.json", &src)]);
+    let catalog = std::fs::read(base.join("profiles.json")).unwrap();
+    let refused = call(&base, &["unlink", "vscode", "alpha"]);
+    assert_eq!(code(&refused), 21, "{}", stderr(&refused));
+    assert_eq!(std::fs::read(outside_file).unwrap(), b"shared");
+    assert_eq!(std::fs::read(base.join("profiles.json")).unwrap(), catalog);
+}
+
+#[cfg(unix)]
+#[test]
+fn unlink_removes_only_the_original_registered_symlink_including_broken_links() {
+    let base = home("unlink-owned-symlink");
+    let add = call(&base, &["add", "vscode", "alpha"]);
+    assert_eq!(code(&add), 0, "{}", stderr(&add));
+    let data = base.join("profiles/vscode/alpha/data");
+    let source = base.join("common-settings.json");
+    let unrelated = base.join("other-settings.json");
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    let target = data.join("settings.json");
+    std::os::unix::fs::symlink(&unrelated, &target).unwrap();
+    register_fixture_links(&base, &[("settings.json", &source)]);
+    let refused = call(&base, &["unlink", "vscode", "alpha"]);
+    assert_eq!(code(&refused), 21, "{}", stderr(&refused));
+    assert_eq!(std::fs::read_link(&target).unwrap(), unrelated);
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&source, &target).unwrap();
+    let removed = call(&base, &["unlink", "vscode", "alpha"]);
+    assert_eq!(code(&removed), 0, "{}", stderr(&removed));
+    assert!(std::fs::symlink_metadata(&target).is_err());
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
+}

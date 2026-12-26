@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod config_unlink;
 mod store_lock;
 use store_lock::StoreLock;
 
@@ -2810,69 +2811,55 @@ pub fn unlink_profile(
     let Some(entry) = previous.get(&key) else {
         return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));
     };
-    let data = profile_dir(base, app, profile).join("data");
+    let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
+    let pids = locked_pids(base, app, profile);
+    if !pids.is_empty() {
+        return Err(Failure::ProfileLocked {
+            profile: profile_dir(base, app, profile),
+            pids,
+        });
+    }
     let wanted: Vec<String> = if names.is_empty() {
         entry.links.keys().cloned().collect()
     } else {
         names.to_vec()
     };
-    let mut links = entry.links.clone();
-    let mut done = vec![];
-    for name in &wanted {
-        let Some(rel) = clean_rel(name) else {
-            return Err(Failure::IsolationBreachRisk {
-                path: data.join(name),
-                why: format!("'{name}' is not a safe relative path"),
-            });
-        };
-        let target = data.join(&rel);
-        if fs::symlink_metadata(&target).is_err() {
-            links.remove(name);
-            continue;
-        }
-        if copy {
-            let is_dir = fs::metadata(&target).map(|m| m.is_dir()).unwrap_or(false);
-            if is_dir {
-                return Err(invalid(
-                    "share",
-                    0,
-                    format!("cannot --copy directory '{name}'"),
-                ));
-            }
-            let bytes = fs::read(&target).map_err(|e| Failure::PartialSetupRolledBack {
-                step: "unlink".into(),
-                source: e.to_string(),
-            })?;
-            let tmp = target.with_extension("separately-tmp");
-            fs::write(&tmp, &bytes).map_err(|e| Failure::PartialSetupRolledBack {
-                step: "unlink".into(),
-                source: e.to_string(),
-            })?;
-            remove_link(&target).map_err(|e| Failure::PartialSetupRolledBack {
-                step: "unlink".into(),
-                source: e.to_string(),
-            })?;
-            fs::rename(&tmp, &target).map_err(|e| Failure::PartialSetupRolledBack {
-                step: "unlink".into(),
-                source: e.to_string(),
-            })?;
-        } else {
-            remove_link(&target).map_err(|e| Failure::PartialSetupRolledBack {
-                step: "unlink".into(),
-                source: e.to_string(),
-            })?;
-        }
-        links.remove(name);
-        done.push(name.clone());
-    }
+    let profile_root = profile_dir(base, app, profile);
+    let data = profile_root.join("data");
     let mut next = previous.clone();
-    if let Some(e) = next.get_mut(&key) {
-        e.links = links;
-        if e.links.is_empty() {
-            e.link_mode = None;
+    let mut paths = std::collections::BTreeSet::new();
+    let mut edits = Vec::new();
+    let mut done = Vec::new();
+    for name in &wanted {
+        let path = data.join(name);
+        let rel = clean_rel(name)
+            .ok_or_else(|| config_unlink::refuse(&path, "not a safe relative path"))?;
+        let target = data.join(&rel);
+        let source = entry
+            .links
+            .get(name)
+            .ok_or_else(|| config_unlink::refuse(&target, "not a registered shared path"))?;
+        let normalized = if cfg!(windows) {
+            target.to_string_lossy().to_ascii_lowercase()
+        } else {
+            target.to_string_lossy().into_owned()
+        };
+        if !paths.insert(normalized) {
+            return Err(config_unlink::refuse(&target, "duplicate requested path"));
+        }
+        let source = PathBuf::from(source);
+        if config_unlink::present_owned(base, &target, &source, copy)? {
+            edits.push(config_unlink::Edit::new(target, source));
+            done.push(name.clone());
+        }
+        if let Some(e) = next.get_mut(&key) {
+            e.links.remove(name);
         }
     }
-    save_store(base, &next)?;
+    if let Some(e) = next.get_mut(&key).filter(|e| e.links.is_empty()) {
+        e.link_mode = None;
+    }
+    config_unlink::apply(base, &mut edits, copy, || save_store(base, &next))?;
     Ok(done)
 }
 
