@@ -136,3 +136,33 @@ fn no_write_canary_exits_24() {
     );
     assert_eq!(before, host_mtimes(&dirs), "probe touched host home dirs");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_bubblewrap_never_executes_a_probe_target_on_the_host() {
+    let root = std::env::temp_dir().join(format!(
+        "separately-missing-probe-sandbox-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let directory = root.to_str().unwrap();
+    let output = probe_canary(
+        &["--timeout", "1"],
+        &[("PATH", directory), ("HOME", directory)],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(24), "{stderr}");
+    assert!(
+        stderr.contains("bubblewrap is required for Linux probe execution"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("bootstrap probe-a"), "{stderr}");
+}

@@ -46,6 +46,14 @@ CI real-app E2E proves automated launch and isolation mechanics, not physical de
 
 No release tag without this checklist passing and its result recorded in the release notes.
 
+On Linux, the strategy probe mounts a fresh, minimal device tree in bubblewrap
+rather than bind-mounting the host's `/dev`. A runtime regression opens
+`/dev/null` for both reading and writing and verifies the host-home sentinel
+stays hidden while the profile is writable. If bubblewrap or the home
+overlay is unavailable, the CLI reports an inconclusive probe without
+starting the target outside containment. The official VS Code gate is separate: it still has to start both editors with their own application
+sandbox enabled. A failed launch is not counted as a verified recipe.
+
 ## Milestone 5 probe verification matrix (v0.4.0)
 
 | Ticket | Command to run | Green progress signal | Exact failure signal |

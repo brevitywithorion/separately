@@ -129,7 +129,7 @@ impl Session {
         label: &str,
     ) -> Result<(), Failure> {
         #[cfg(target_os = "linux")]
-        let mut cmd = linux_spawn_command(binary, strategy, profile_dir, decoy_home);
+        let mut cmd = linux_spawn_command(binary, strategy, profile_dir, decoy_home)?;
         #[cfg(not(target_os = "linux"))]
         let mut cmd = {
             let mut cmd = Command::new(binary);
@@ -521,63 +521,161 @@ fn linux_spawn_command(
     strategy: &CandidateStrategy,
     profile_dir: &Path,
     decoy_home: &Path,
-) -> Command {
-    let Some(bwrap) = find_on_path("bwrap") else {
-        let mut cmd = Command::new(binary);
-        for arg in &strategy.args {
-            cmd.arg(fill_profile(arg, profile_dir));
+) -> Result<Command, Failure> {
+    let bwrap = find_on_path("bwrap").ok_or_else(|| Failure::ProbeInconclusive {
+        reason: "bubblewrap is required for Linux probe execution; the target was not started"
+            .into(),
+    })?;
+    let host_home = std::env::var_os("HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.parent().is_some() && path.is_dir())
+        .ok_or_else(|| Failure::ProbeInconclusive {
+            reason: "the Linux probe needs an existing absolute home directory to mask; the target was not started".into(),
+        })?;
+    linux_probe_in_bwrap(
+        &bwrap,
+        &host_home,
+        binary,
+        strategy,
+        profile_dir,
+        decoy_home,
+    )
+    .ok_or_else(|| Failure::ProbeInconclusive {
+        reason: "could not set up the Linux probe home overlay; the target was not started".into(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_probe_in_bwrap(
+    bwrap: &Path,
+    host_home: &Path,
+    binary: &Path,
+    strategy: &CandidateStrategy,
+    profile_dir: &Path,
+    decoy_home: &Path,
+) -> Option<Command> {
+    let effective = effective_home(strategy, profile_dir, decoy_home);
+    if effective == host_home || fs::create_dir_all(&effective).is_err() {
+        return None;
+    }
+    let mut cmd = super::os_linux::probe_bwrap(bwrap);
+    for dir in ["/tmp", "/run"] {
+        if Path::new(dir).is_dir() {
+            cmd.args(["--bind", dir, dir]);
         }
-        return cmd;
-    };
-    let host_home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    if let Some(host_home) = host_home {
-        let effective = effective_home(strategy, profile_dir, decoy_home);
-        if effective != host_home && fs::create_dir_all(&effective).is_ok() {
-            let mut cmd = Command::new(&bwrap);
-            cmd.args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--bind",
-                "/dev",
-                "/dev",
-                "--proc",
-                "/proc",
-            ]);
-            for dir in ["/tmp", "/run"] {
-                if Path::new(dir).is_dir() {
-                    cmd.args(["--bind", dir, dir]);
-                }
-            }
-            cmd.arg("--bind").arg(&effective).arg(&host_home);
-            if let Ok(canonical_binary) = fs::canonicalize(binary) {
-                if let Ok(relative) = canonical_binary.strip_prefix(&host_home) {
-                    if let Some(first) = relative.components().next() {
-                        let expose = host_home.join(first.as_os_str());
-                        if expose.exists() && expose != host_home {
-                            let mountpoint = effective.join(first.as_os_str());
-                            if fs::create_dir_all(&mountpoint).is_ok() {
-                                cmd.arg("--ro-bind").arg(&expose).arg(&expose);
-                            }
-                        }
+    }
+    cmd.arg("--bind").arg(&effective).arg(host_home);
+    if let Ok(canonical_binary) = fs::canonicalize(binary) {
+        if let Ok(relative) = canonical_binary.strip_prefix(host_home) {
+            if let Some(first) = relative.components().next() {
+                let expose = host_home.join(first.as_os_str());
+                if expose.exists() && expose != host_home {
+                    let mountpoint = effective.join(first.as_os_str());
+                    if fs::create_dir_all(&mountpoint).is_ok() {
+                        cmd.arg("--ro-bind").arg(&expose).arg(&expose);
                     }
                 }
             }
-            cmd.args(["--die-with-parent", "--"]);
-            cmd.arg(binary);
-            for arg in &strategy.args {
-                cmd.arg(fill_profile(arg, profile_dir));
-            }
-            return cmd;
         }
     }
-    let mut cmd = Command::new(binary);
+    cmd.args(["--die-with-parent", "--"]);
+    cmd.arg(binary);
     for arg in &strategy.args {
         cmd.arg(fill_profile(arg, profile_dir));
     }
-    cmd
+    Some(cmd)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_probe_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn probe_private_devices_keep_null_usable_and_hide_host_home() {
+        let Some(bwrap) = find_on_path("bwrap") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "hosted Linux must provide bubblewrap"
+            );
+            return;
+        };
+        let available = Command::new(&bwrap)
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "/bin/true",
+            ])
+            .output()
+            .unwrap();
+        if !available.status.success() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "hosted bubblewrap preflight: {:?}",
+                available
+            );
+            eprintln!("local bubblewrap not available: {:?}", available);
+            return;
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let lab = Cleanup(make_workdir().unwrap());
+        let host = lab.0.join("original-home");
+        let profile = lab.0.join("profile");
+        let decoy = lab.0.join("decoy");
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let sentinel = host.join("host-only");
+        fs::write(&sentinel, "do not expose").unwrap();
+        let strategy = CandidateStrategy {
+            tier: 1,
+            name: "private-dev".into(),
+            args: vec![
+                "-ec".into(),
+                r#"test -c /dev/null; exec 9<>/dev/null; test ! -e "$1"; test -r /proc/self/status; printf ready > "$2/guest-marker"; stat -c '%d:%i' /dev"#.into(),
+                "probe-test".into(),
+                sentinel.to_string_lossy().into_owned(),
+                "{profile_dir}".into(),
+            ],
+            env: BTreeMap::new(),
+            window_stamp: false,
+            caveats: vec![],
+        };
+        let result = linux_probe_in_bwrap(
+            &bwrap,
+            &host,
+            Path::new("/bin/sh"),
+            &strategy,
+            &profile,
+            &decoy,
+        )
+        .expect("build the real probe sandbox command")
+        .output()
+        .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let real_dev = fs::metadata("/dev").unwrap();
+        let outside = format!("{}:{}", real_dev.dev(), real_dev.ino());
+        assert_ne!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            outside,
+            "must not bind the host /dev"
+        );
+        assert_eq!(fs::read(profile.join("guest-marker")).unwrap(), b"ready");
+        assert_eq!(fs::read(sentinel).unwrap(), b"do not expose");
+    }
 }
 
 fn make_workdir() -> Result<PathBuf, Failure> {

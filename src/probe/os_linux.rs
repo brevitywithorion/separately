@@ -64,6 +64,15 @@ pub fn doctor_probe_env(lines: &mut Vec<String>) -> bool {
     missing
 }
 
+pub(super) fn probe_bwrap(path: impl AsRef<Path>) -> Command {
+    let mut command = Command::new(path.as_ref());
+    // Bubblewrap's ordinary bind mounts are nodev. The host /dev bind
+    // lets apps see /dev/null, but they cannot open it. A private device
+    // tree provides the standard nodes without exposing the host devices.
+    command.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    command
+}
+
 pub fn bwrap_sentinel(decoy_home: &Path) -> SentinelResult {
     let sentinel = decoy_home.join(".ssh").join("probe_sentinel");
     let Some(bwrap) = find_on_path("bwrap") else {
@@ -75,8 +84,7 @@ pub fn bwrap_sentinel(decoy_home: &Path) -> SentinelResult {
             readable: false,
         };
     };
-    let output = Command::new(bwrap)
-        .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+    let output = probe_bwrap(bwrap)
         .arg("--tmpfs")
         .arg(decoy_home)
         .args([
