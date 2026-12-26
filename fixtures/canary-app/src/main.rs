@@ -187,6 +187,14 @@ fn main() {
     if let Some(rel) = &leak_home {
         write_leak(rel);
     }
+    #[cfg(unix)]
+    if let Some(marker) = env_nonempty("CANARY_READONLY_PROBE_SUBDIR") {
+        use std::os::unix::fs::PermissionsExt;
+        let private = dir.join("cleanup-refusal");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("owned-marker"), marker).unwrap();
+        fs::set_permissions(private, fs::Permissions::from_mode(0o500)).unwrap();
+    }
     println!(
         "READY pid={} token={token} settings={}",
         std::process::id(),

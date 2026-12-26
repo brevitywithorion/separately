@@ -249,3 +249,107 @@ fn doctor_probe_env_reports_probe_prerequisites() {
     #[cfg(target_os = "windows")]
     assert!(stdout.contains("probe job-object:"), "{stdout}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unsuccessful_workspace_cleanup_never_emits_a_recipe_or_tries_the_next_candidate() {
+    verify_unremovable_probe_workspace(None, 24);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unsuccessful_workspace_cleanup_does_not_mask_a_profile_leak() {
+    verify_unremovable_probe_workspace(Some(".secret/test-leak"), 22);
+}
+
+#[cfg(target_os = "linux")]
+fn verify_unremovable_probe_workspace(leak: Option<&str>, expected_code: i32) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let dir = tmp(if leak.is_some() {
+        "unremovable-leak"
+    } else {
+        "unremovable-workspace"
+    });
+    let report = dir.join("report.json");
+    let recipes = dir.join("recipes");
+    fs::create_dir(&recipes).unwrap();
+    let canary = common::canary_app();
+    assert!(canary.is_file(), "build the workspace canary first");
+    let marker_text = format!(
+        "cleanup fixture {} {}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let mut command = probe_cmd(
+        &canary,
+        &[
+            "--verify",
+            "--try-strategies",
+            "--report",
+            report.to_str().unwrap(),
+            "--write",
+            "--id",
+            "cleanup-fixture",
+        ],
+    );
+    if let Some(leak) = leak {
+        command.env("CANARY_LEAK_HOME", leak);
+    }
+    let child = command
+        .env("CANARY_READONLY_PROBE_SUBDIR", &marker_text)
+        .env("SEPARATELY_RECIPES_DIR", &recipes)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let prefix = format!("sv-probe-{}-", child.id());
+    let output = child.wait_with_output().unwrap();
+    // Restore only the deliberately protected canary fixtures under this
+    // specific child PID, then remove their now-removable temporary roots.
+    let mut residue = 0;
+    for entry in fs::read_dir("/tmp").unwrap().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix)
+            || !entry.file_type().unwrap().is_dir()
+        {
+            continue;
+        }
+        let root = entry.path();
+        let mut matched = 0;
+        for side in ["profile-a", "profile-b"] {
+            let protected = root.join(side).join("cleanup-refusal");
+            let marker = protected.join("owned-marker");
+            if fs::read(&marker).is_ok_and(|m| m == marker_text.as_bytes()) {
+                fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            fs::remove_dir_all(root).unwrap();
+            residue += matched;
+        }
+    }
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        residue, 2,
+        "both isolated profile canaries wrote their state"
+    );
+    assert_eq!(output.status.code(), Some(expected_code), "{stderr}");
+    let payload = fs::read_to_string(&report).unwrap();
+    assert!(
+        payload.contains(r#""probe_workspace_cleanup":"fail""#),
+        "{payload}"
+    );
+    assert!(payload.contains(r#""emitted_yaml":null"#), "{payload}");
+    if let Some(leak) = leak {
+        assert!(payload.contains(leak), "{payload}");
+    }
+    assert!(stderr.contains("stopping the strategy ladder"), "{stderr}");
+    assert_eq!(payload.matches(r#""candidate":"#).count(), 1, "{payload}");
+    assert!(fs::read_dir(recipes).unwrap().next().is_none());
+    fs::remove_dir_all(dir).unwrap();
+}

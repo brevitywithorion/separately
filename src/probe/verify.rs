@@ -1,16 +1,17 @@
 use super::CandidateStrategy;
 use crate::Failure;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 15;
 pub const STABILIZATION_MILLIS: u64 = 4000;
 
 static PROBE_WORKDIR_SEQ: AtomicU64 = AtomicU64::new(0);
+const WORKSPACE_CLEANUP: &str = "probe_workspace_cleanup";
 
 type Snapshot = BTreeMap<String, (u64, u128)>;
 
@@ -44,6 +45,12 @@ pub struct VerifyAttempt {
     pub warnings: Vec<String>,
     pub window_stamp: bool,
     pub failing_phase: Option<u8>,
+}
+
+impl VerifyAttempt {
+    pub(super) fn cleanup_blocked(&self) -> bool {
+        self.os_checks.get(WORKSPACE_CLEANUP).map(String::as_str) == Some("fail")
+    }
 }
 
 struct AttemptState<'a> {
@@ -112,6 +119,8 @@ impl AttemptState<'_> {
 struct Session {
     root: PathBuf,
     keep: bool,
+    finished: bool,
+    stopped: Option<usize>,
     children: Vec<Child>,
     #[cfg(target_os = "windows")]
     jobs: Vec<Option<super::os_windows::ProbeJob>>,
@@ -210,6 +219,56 @@ impl Session {
 
     fn pid(&self, index: usize) -> Option<u32> {
         self.children.get(index).map(Child::id)
+    }
+
+    fn shutdown(&mut self) -> usize {
+        if let Some(orphans) = self.stopped {
+            return orphans;
+        }
+        let orphans = self.terminate_all();
+        self.stopped = Some(orphans);
+        // Release process/job handles too: a Windows child or an OS watcher
+        // can still be unwinding after the last process stopped accepting work.
+        self.children.clear();
+        #[cfg(target_os = "windows")]
+        self.jobs.clear();
+        orphans
+    }
+
+    fn finish(&mut self, attempt: &mut VerifyAttempt) {
+        self.finished = true;
+        let orphans = self.shutdown();
+        let cleanup = if orphans != 0 {
+            Err(io::Error::other("process teardown was not verified"))
+        } else if self.keep {
+            eprintln!("[probe] kept workdir: {}", self.root.display());
+            attempt
+                .os_checks
+                .insert(WORKSPACE_CLEANUP.into(), "retained".into());
+            return;
+        } else {
+            remove_owned_workspace(&self.root)
+        };
+        match cleanup {
+            Ok(()) => {
+                attempt
+                    .os_checks
+                    .insert(WORKSPACE_CLEANUP.into(), "pass".into());
+            }
+            Err(error) => {
+                let message = format!("cannot remove the probe workspace: {error}");
+                attempt
+                    .os_checks
+                    .insert(WORKSPACE_CLEANUP.into(), "fail".into());
+                attempt.warnings.push(message.clone());
+                if attempt.passed {
+                    attempt.passed = false;
+                    attempt.exit_code = 24;
+                    attempt.failing_phase = Some(3);
+                    attempt.failure = Some(Failure::ProbeInconclusive { reason: message });
+                }
+            }
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -349,12 +408,42 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.terminate_all();
-        if self.keep {
-            eprintln!("[probe] kept workdir: {}", self.root.display());
-        } else {
-            let _ = fs::remove_dir_all(&self.root);
+        // Normal outcomes have an explicit, reported teardown. Drop is only
+        // a last resort for unwinding, and never removes a live workspace.
+        if !self.finished && self.shutdown() == 0 && !self.keep {
+            let _ = remove_owned_workspace(&self.root);
         }
+    }
+}
+
+fn remove_owned_workspace(root: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(1250);
+    loop {
+        match fs::symlink_metadata(root) {
+            Ok(info) if !info.is_dir() => {
+                return Err(io::Error::other("expected the owned probe directory"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        // Rust's recursive removal does not follow links inside the tree.
+        let removed = fs::remove_dir_all(root);
+        match fs::symlink_metadata(root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let error = removed
+            .err()
+            .unwrap_or_else(|| io::Error::other("probe directory still present"));
+        // Win32 access/sharing/lock and not-empty errors can persist until
+        // OS handles finish closing. Never change file attributes or ACLs.
+        let transient = cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145));
+        if !transient || Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -693,7 +782,16 @@ fn make_workdir() -> Result<PathBuf, Failure> {
         std::process::id(),
         nanos % 1_000_000_000
     ));
-    fs::create_dir_all(&root).map_err(|e| Failure::ProbeInconclusive {
+    // Creation is exclusive: never adopt an existing directory (or its
+    // contents) merely because it happens to have our generated name.
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&root)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&root);
+    created.map_err(|e| Failure::ProbeInconclusive {
         reason: format!("cannot create probe workdir: {e}"),
     })?;
     Ok(root)
@@ -863,21 +961,38 @@ pub fn verify_candidate(
         let code = f.code();
         return state.fail(f, vec![], "failed", code);
     }
-    let timeout_secs = timeout_secs.max(1);
-    let timeout = Duration::from_secs(timeout_secs);
     let root = match make_workdir() {
         Ok(root) => root,
         Err(f) => return state.fail(f, vec![], "failed", 24),
     };
     let mut session = Session {
-        root: root.clone(),
+        root,
         keep: keep_workdir,
+        finished: false,
+        stopped: None,
         children: vec![],
         #[cfg(target_os = "windows")]
         jobs: vec![],
         #[cfg(target_os = "windows")]
         job_ok: vec![],
     };
+    let mut attempt = verify_in_session(binary, &mut session, timeout_secs, state, progress);
+    session.finish(&mut attempt);
+    attempt.duration_ms = start.elapsed().as_millis() as u64;
+    attempt
+}
+
+fn verify_in_session(
+    binary: &Path,
+    session: &mut Session,
+    timeout_secs: u64,
+    mut state: AttemptState<'_>,
+    progress: &mut dyn FnMut(&str),
+) -> VerifyAttempt {
+    let root = session.root.clone();
+    let timeout_secs = timeout_secs.max(1);
+    let timeout = Duration::from_secs(timeout_secs);
+    let strategy = state.strategy;
     let decoy = root.join("decoy_home");
     let profile_a = root.join("profile-a");
     let profile_b = root.join("profile-b");
@@ -1075,12 +1190,12 @@ pub fn verify_candidate(
         let detail = format!(
             "probe-b exited early (code={code} after {ms}ms) while probe-a remained alive — single-instance lock collapsed"
         );
-        let _ = session.terminate_all();
+        let _ = session.shutdown();
         let f = Failure::ProbeSingleInstanceCollapse { detail };
         return state.fail(f, vec![], "failed", 23);
     }
     if let Some(code) = a_died {
-        let _ = session.terminate_all();
+        let _ = session.shutdown();
         let tail = tail_lines(&root.join("probe-a.stderr"), 20);
         let reason = if tail.trim().is_empty() {
             format!("probe-a exited early (code={code}) during the dual-instance check")
@@ -1094,7 +1209,7 @@ pub fn verify_candidate(
         return state.fail(f, vec![], "failed", 24);
     }
     if let Some(code) = b_died {
-        let _ = session.terminate_all();
+        let _ = session.shutdown();
         let tail = tail_lines(&root.join("probe-b.stderr"), 20);
         let reason = if tail.trim().is_empty() {
             format!("probe-b exited early (code={code}) during the dual-instance check")
@@ -1136,7 +1251,7 @@ pub fn verify_candidate(
         }
     }
     state.failing_phase = Some(3);
-    let orphans = session.terminate_all();
+    let orphans = session.shutdown();
     progress(&format!(
         "[probe] phase 3/4: teardown ({orphans} orphan processes)"
     ));
@@ -1205,4 +1320,76 @@ pub fn verify_candidate(
         return state.fail(f, vec![], dual, 24);
     }
     state.pass()
+}
+
+#[cfg(test)]
+mod workspace_cleanup_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_a_replaced_workspace_root_without_following_it() {
+        let root = make_workdir().unwrap();
+        let unrelated = make_workdir().unwrap();
+        let marker = unrelated.join("preserve");
+        fs::write(&marker, b"unrelated bytes").unwrap();
+        fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &root).unwrap();
+        assert!(remove_owned_workspace(&root).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"unrelated bytes");
+        fs::remove_file(root).unwrap();
+        fs::remove_dir_all(unrelated).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_does_not_claim_success_while_a_native_lock_remains() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_workdir().unwrap();
+        let item = root.join("browser-state");
+        fs::write(&item, b"test-owned payload").unwrap();
+        let locked = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&item)
+            .unwrap();
+        let started = Instant::now();
+        let rejected = remove_owned_workspace(&root);
+        assert!(started.elapsed() >= Duration::from_millis(1250));
+        assert!(rejected.is_err(), "{rejected:?}");
+        assert!(root.is_dir());
+        drop(locked);
+        assert_eq!(fs::read(item).unwrap(), b"test-owned payload");
+        remove_owned_workspace(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_waits_for_a_temporary_native_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_workdir().unwrap();
+        let locked = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(root.join("browser-state"))
+            .unwrap();
+        let first = fs::remove_dir_all(&root).unwrap_err();
+        assert!(
+            matches!(first.raw_os_error(), Some(5 | 32 | 33 | 145)),
+            "{first}"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(locked);
+        });
+        let removed = remove_owned_workspace(&root);
+        release.join().unwrap();
+        assert!(removed.is_ok(), "{removed:?}");
+        assert!(
+            fs::symlink_metadata(&root).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        );
+    }
 }
