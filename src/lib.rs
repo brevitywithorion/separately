@@ -1456,7 +1456,7 @@ pub fn add_profile(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| base.to_path_buf());
     let stage = parent.join(format!(".staging-{profile}-{}", std::process::id()));
-    if let Err(e) = stage_profile(&stage, &recipe, profile, badge) {
+    if let Err(e) = stage_profile(&stage, &recipe, badge) {
         let _ = fs::remove_dir_all(&stage);
         return Err(Failure::PartialSetupRolledBack {
             step: "stage".into(),
@@ -1992,66 +1992,37 @@ pub fn write_launcher(
     badge: Option<&str>,
 ) -> Result<PathBuf, Failure> {
     let dir = profile_dir(base, &recipe.id, profile);
-    let path = write_launcher_into(&dir, recipe, profile, badge).map_err(|e| {
-        Failure::PartialSetupRolledBack {
-            step: "launcher".into(),
-            source: e.to_string(),
-        }
+    write_launcher_icons(&dir, recipe, badge).map_err(|error| Failure::PartialSetupRolledBack {
+        step: "launcher icons".into(),
+        source: error.to_string(),
     })?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let _ = path;
-        platform::after_commit(base, &dir, recipe, profile)?;
-        platform::launcher_path(base, &dir, recipe, profile).ok_or_else(|| {
-            Failure::PartialSetupRolledBack {
-                step: "read launcher registration".into(),
-                source: "launcher registration is missing".into(),
-            }
-        })
-    }
-    #[cfg(target_os = "windows")]
-    Ok(path)
+    platform::after_commit(base, &dir, recipe, profile)?;
+    platform::launcher_path(base, &dir, recipe, profile).ok_or_else(|| {
+        Failure::PartialSetupRolledBack {
+            step: "read launcher registration".into(),
+            source: "launcher registration is missing".into(),
+        }
+    })
 }
 
-fn write_launcher_into(
-    dir: &Path,
-    recipe: &Recipe,
-    profile: &str,
-    badge: Option<&str>,
-) -> std::io::Result<PathBuf> {
+fn write_launcher_icons(dir: &Path, recipe: &Recipe, badge: Option<&str>) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    let icon = dir.join("icon.svg");
-    fs::write(&icon, badged_svg(&recipe.name, badge.unwrap_or("#e11d48")))?;
+    fs::write(
+        dir.join("icon.svg"),
+        badged_svg(&recipe.name, badge.unwrap_or("#e11d48")),
+    )?;
     let rgb = badge.and_then(badge_colour).unwrap_or(DEFAULT_BADGE);
-    let ico = dir.join("icon.ico");
-    fs::write(&ico, badged_ico(rgb))?;
+    fs::write(dir.join("icon.ico"), badged_ico(rgb))?;
     #[cfg(target_os = "macos")]
-    {
-        let _ = profile;
-        let icns = dir.join("icon.icns");
-        fs::write(&icns, badged_icns(rgb))?;
-        Ok(icns)
-    }
+    fs::write(dir.join("icon.icns"), badged_icns(rgb))?;
     #[cfg(target_os = "linux")]
-    {
-        let _ = profile;
-        let png = dir.join("icon.png");
-        fs::write(&png, badged_png(rgb, 128))?;
-        Ok(png)
-    }
-    #[cfg(target_os = "windows")]
-    platform::write_launcher(dir, recipe, profile, &ico)
+    fs::write(dir.join("icon.png"), badged_png(rgb, 128))?;
+    Ok(())
 }
 
-fn stage_profile(
-    stage: &Path,
-    recipe: &Recipe,
-    profile: &str,
-    badge: Option<&str>,
-) -> std::io::Result<()> {
+fn stage_profile(stage: &Path, recipe: &Recipe, badge: Option<&str>) -> std::io::Result<()> {
     fs::create_dir_all(stage.join("data"))?;
-    write_launcher_into(stage, recipe, profile, badge)?;
-    Ok(())
+    write_launcher_icons(stage, recipe, badge)
 }
 
 fn check_store(base: &Path) -> Result<usize, String> {
@@ -2461,9 +2432,9 @@ pub fn launch_profile(
     let stamping = recipe.window_stamp || opts.stamp_windows;
     #[cfg(target_os = "windows")]
     let window_watch = if stamping {
-        let aumid = format!("Separately.{}.{}", recipe.id, profile);
-        let icon = profile_dir(base, &recipe.id, profile).join("icon.ico");
-        job.watch_windows(&aumid, &icon)
+        let dir = profile_dir(base, &recipe.id, profile);
+        platform::registered_app_id(base, &dir, &recipe, profile)
+            .and_then(|id| job.watch_windows(&id, &dir.join("icon.ico")))
     } else {
         None
     };

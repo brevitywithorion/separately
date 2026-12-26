@@ -71,8 +71,8 @@ buttons/icons, and that closing one profile leaves the other running.
 Also confirm on Windows:
 
 - `separately --version`, `separately list`, and `separately doctor` exit `0`.
-- A `.lnk` shortcut created by `add` has `Separately.<app>.<profile>` as its
-  `PKEY_AppUserModel_ID` and `HKCU\Software\Classes\AppUserModelId\Separately.<app>.<profile>`
+- A `.lnk` shortcut created by `add` has its store-bound `Separately.StoreV1.<app>.<profile>.<store-id>` as its
+  `PKEY_AppUserModel_ID` and `HKCU\Software\Classes\AppUserModelId\<recorded-id>`
   contains `DisplayName` and `IconUri`; `remove --purge` deletes the key.
 - `separately run <app> work --stamp-windows` with `canary-app` exits cleanly
   and `remove --purge` removes the profile dir, shortcut and registry key.

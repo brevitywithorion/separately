@@ -18,6 +18,8 @@ mod macos_tray;
 mod macos_wrapper;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(any(target_os = "windows", test))]
+mod windows_identity;
 #[cfg(target_os = "windows")]
 mod windows_tray;
 
@@ -38,8 +40,7 @@ pub fn resolve(recipe: &Recipe) -> (Option<PathBuf>, Vec<PathBuf>) {
     host::resolve(recipe)
 }
 
-/// Where the verified Linux desktop entry or macOS bundle is registered.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The verified native launcher registered for this profile.
 pub fn launcher_path(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> Option<PathBuf> {
     host::launcher_path(base, dir, recipe, profile)
 }
@@ -56,33 +57,24 @@ pub fn refresh_wrapper(
 }
 
 #[cfg(target_os = "windows")]
-pub fn write_launcher(
+pub fn registered_app_id(
+    base: &Path,
     dir: &Path,
     recipe: &Recipe,
     profile: &str,
-    icon: &Path,
-) -> std::io::Result<PathBuf> {
-    host::write_launcher(dir, recipe, profile, icon)
+) -> Option<String> {
+    host::registered_app_id(base, dir, recipe, profile)
 }
-
-pub fn remove_launcher(_base: &Path, dir: &Path, recipe: &Recipe, profile: &str) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    host::remove_launcher(_base, dir, recipe, profile);
-    #[cfg(target_os = "windows")]
-    host::remove_launcher(dir, recipe, profile);
+pub fn remove_launcher(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) {
+    host::remove_launcher(base, dir, recipe, profile);
 }
-
-/// Publish the post-commit desktop launcher or Windows AppUserModelId.
 pub fn after_commit(
-    _base: &Path,
+    base: &Path,
     dir: &Path,
     recipe: &Recipe,
     profile: &str,
 ) -> Result<(), Failure> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return host::after_commit(_base, dir, recipe, profile);
-    #[cfg(target_os = "windows")]
-    host::after_commit(dir, recipe, profile)
+    host::after_commit(base, dir, recipe, profile)
 }
 
 /// The platform's own refusal (a Mac App Store sandboxed bundle).

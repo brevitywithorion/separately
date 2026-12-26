@@ -60,6 +60,13 @@ per-profile data argument. Standard portable archives and app bundles are refuse
 without modifying them; custom forwarding wrappers may hide the actual installation
 layout, so pass the actual installed executable instead.
 
+On Windows, a new shortcut records the installing executable, profile store
+and recipe directory. Equal profile names in different stores receive
+different AppUserModelIDs. Removal cleans up only the profile's owned
+registration; older shortcuts and unowned keys are left alone. Use
+`separately run <app> <profile>` with the intended store for a legacy profile.
+Physical taskbar pinning is a separate verification step.
+
 New macOS profile wrappers remember their own store and recipe directory.
 `separately plan <app> <profile> --json` reports the registered wrapper path
 (or `null` when it cannot verify one). For a legacy profile or a moved

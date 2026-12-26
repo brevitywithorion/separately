@@ -134,6 +134,11 @@ A release tag requires the CI/schema, canary, real-app E2E, OS artifact, and phy
   data eligible for deletion by `add`. Portable CLI regressions cover existing
   data and a dangling link; reuse of the same name requires moving the old data
   or choosing a new profile name. No automatic reattachment of old account data.
+- SEP-014: new Windows `.lnk` files and AppUserModelIDs are scoped to the
+  registered store; the shortcut records the real CLI and both configuration
+  roots. Windows cleanup requires the exact owned marker; existing shared
+  legacy keys are not migrated or deleted. Physical taskbar pinning stays
+  separate from shortcut and registry validation.
 - SEP-023: Linux menu files are published only after profile commit, use
   distinct store-bound names, and point to the registered CLI, store, recipes
   and final icon. Removal targets only the recorded identical entry; no

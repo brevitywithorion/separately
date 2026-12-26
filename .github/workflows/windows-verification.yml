@@ -121,9 +121,11 @@ jobs:
           $profileData = Join-Path $homeDir 'profiles\vscode\work\data'
           $lnk = Join-Path $homeDir 'profiles\vscode\work\vscode-work.lnk'
           if (-not (Test-Path $lnk)) { throw "missing generated .lnk: $lnk" }
-          $aumidKey = 'HKCU:\Software\Classes\AppUserModelId\Separately.vscode.work'
+          $aumid = Get-Content -Raw (Join-Path $homeDir 'profiles\vscode\work\windows-aumid.txt')
+          if ($aumid -notmatch '^Separately\.StoreV1\.vscode\.work\.[0-9a-f]{16}$') { throw "no owned AppUserModelId receipt" }
+          $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$aumid"
           $key = Get-ItemProperty $aumidKey
-          if ($key.DisplayName -ne 'VS Code (work)' -or -not $key.IconUri.EndsWith('icon.ico')) {
+          if ($key.DisplayName -ne 'VS Code (work)' -or -not $key.IconUri.EndsWith('icon.ico') -or -not $key.SeparatelyOwnerV1) {
             throw "unexpected AppUserModelId registration"
           }
 

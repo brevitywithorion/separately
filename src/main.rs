@@ -89,8 +89,52 @@ fn print_plan(
     Ok(())
 }
 
+#[cfg(windows)]
+fn bind_shell_launch(args: &mut Vec<String>) -> Option<PathBuf> {
+    if args.first().map(String::as_str) != Some("__shell-launch") {
+        return None;
+    }
+    let invalid_shell = || Failure::InvalidInput {
+        field: "launcher".into(),
+        line: 0,
+        message: "expected a registered Windows profile launcher with absolute roots".into(),
+    };
+    if !(args.len() == 5 || (args.len() == 7 && args[5..] == ["--dry-run", "--json"])) {
+        fail(invalid_shell());
+    }
+    if args[3..5].iter().any(|slug| {
+        slug.is_empty()
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) {
+        fail(invalid_shell());
+    }
+    let store = PathBuf::from(&args[1]);
+    let recipes = PathBuf::from(&args[2]);
+    if !store.is_absolute()
+        || !recipes.is_absolute()
+        || !std::fs::symlink_metadata(store.join("profiles.json")).is_ok_and(|meta| meta.is_file())
+    {
+        fail(invalid_shell());
+    }
+    // Apply only at program entry; never inherit a different desktop store.
+    std::env::set_var("SEPARATELY_HOME", &store);
+    std::env::set_var("SEPARATELY_RECIPES_DIR", &recipes);
+    args.drain(1..3);
+    args[0] = "run".to_owned();
+    Some(store)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    let (args, base) = {
+        let mut args = args;
+        let base = bind_shell_launch(&mut args).unwrap_or_else(data_dir);
+        (args, base)
+    };
+    #[cfg(not(windows))]
     let base = data_dir();
     match args.first().map(|s| s.as_str()) {
         Some("--version") | Some("-V") => {
