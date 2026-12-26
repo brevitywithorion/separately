@@ -933,3 +933,63 @@ fn completed_runner_leaves_a_replacement_runtime_marker_untouched() {
     assert_eq!(std::fs::read_to_string(&lock).unwrap(), original);
     assert_eq!(std::fs::read_to_string(&old).unwrap(), original);
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn add_refuses_a_redirected_profiles_root_without_catalog_or_external_changes() {
+    let store = home("add-redirected-profiles");
+    let unrelated = home("add-redirected-profiles-unrelated");
+    assert_eq!(code(&call(&store, &["add", "cursor", "baseline"])), 0);
+    let profiles = store.join("profiles");
+    let original = store.join("original-profiles");
+    std::fs::rename(&profiles, &original).unwrap();
+    std::fs::write(unrelated.join("sentinel"), b"separate data").unwrap();
+    link_dir(&unrelated, &profiles);
+    let before = std::fs::read(store.join("profiles.json")).unwrap();
+    let prevented = call(&store, &["add", "cursor", "new-profile"]);
+    assert_eq!(code(&prevented), 21, "{}", stderr(&prevented));
+    assert_eq!(std::fs::read(store.join("profiles.json")).unwrap(), before);
+    assert_eq!(
+        std::fs::read(unrelated.join("sentinel")).unwrap(),
+        b"separate data"
+    );
+    assert_eq!(std::fs::read_dir(&unrelated).unwrap().count(), 1);
+    assert!(original
+        .join("cursor")
+        .join("baseline")
+        .join("data")
+        .is_dir());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn add_refuses_an_app_directory_redirect_even_to_another_managed_app() {
+    let store = home("add-redirected-app");
+    assert_eq!(code(&call(&store, &["add", "cursor", "existing"])), 0);
+    assert_eq!(code(&call(&store, &["add", "vscode", "existing"])), 0);
+    let profiles = store.join("profiles");
+    let cursor = profiles.join("cursor");
+    let vscode = profiles.join("vscode");
+    std::fs::rename(&cursor, profiles.join("original-cursor")).unwrap();
+    link_dir(&vscode, &cursor);
+    let before = std::fs::read(store.join("profiles.json")).unwrap();
+    let prevented = call(&store, &["add", "cursor", "other-profile"]);
+    assert_eq!(code(&prevented), 21, "{}", stderr(&prevented));
+    assert_eq!(std::fs::read(store.join("profiles.json")).unwrap(), before);
+    assert!(!vscode.join("other-profile").exists());
+    assert!(vscode.join("existing").join("data").is_dir());
+}
+
+#[test]
+fn add_never_overwrites_an_existing_unregistered_empty_directory() {
+    let store = home("add-existing-empty");
+    assert_eq!(code(&call(&store, &["add", "cursor", "baseline"])), 0);
+    let foreign = store.join("profiles").join("cursor").join("unregistered");
+    std::fs::create_dir(&foreign).unwrap();
+    let before = std::fs::read(store.join("profiles.json")).unwrap();
+    let prevented = call(&store, &["add", "cursor", "unregistered"]);
+    assert_eq!(code(&prevented), 21, "{}", stderr(&prevented));
+    assert!(foreign.is_dir());
+    assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 0);
+    assert_eq!(std::fs::read(store.join("profiles.json")).unwrap(), before);
+}

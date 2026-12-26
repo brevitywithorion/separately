@@ -90,7 +90,7 @@ impl Record {
     }
 }
 
-fn opened_identity(file: &fs::File) -> Result<Option<FileIdentity>, Failure> {
+pub(crate) fn opened_identity(file: &fs::File) -> Result<Option<FileIdentity>, Failure> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

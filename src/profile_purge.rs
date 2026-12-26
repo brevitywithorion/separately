@@ -11,9 +11,9 @@ fn purge_error(path: &Path, action: &str, error: io::Error) -> Failure {
     }
 }
 
-struct Directory {
-    path: PathBuf,
-    id: FileIdentity,
+pub(crate) struct Directory {
+    pub(crate) path: PathBuf,
+    pub(crate) id: FileIdentity,
     // Excluding FILE_SHARE_DELETE holds each normal Windows directory's name
     // stable during the operation. The leaf is not pinned this way so that
     // Separately can atomically move it itself.
@@ -22,7 +22,7 @@ struct Directory {
 }
 
 impl Directory {
-    fn read(path: &Path, pin: bool) -> Result<Option<Self>, Failure> {
+    pub(crate) fn read(path: &Path, pin: bool) -> Result<Option<Self>, Failure> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(md) => md,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -31,7 +31,7 @@ impl Directory {
         if !metadata.is_dir() || redirected(&metadata) {
             return Err(refuse(
                 path,
-                "purge refuses redirected or non-directory profile paths",
+                "managed profile path is redirected or not a directory",
             ));
         }
         #[cfg(unix)]
@@ -69,7 +69,7 @@ impl Directory {
             if !md.is_dir() || redirected(&md) {
                 return Err(refuse(
                     path,
-                    "purge will not follow a Windows reparse point",
+                    "managed profile path is a Windows reparse point",
                 ));
             }
             let id = crate::config_unlink::windows_file_identity(&file)
@@ -90,13 +90,13 @@ impl Directory {
         }
     }
 
-    fn unchanged(&self) -> Result<(), Failure> {
+    pub(crate) fn unchanged(&self) -> Result<(), Failure> {
         if Self::read(&self.path, false)?.is_some_and(|now| now.id == self.id) {
             Ok(())
         } else {
             Err(refuse(
                 &self.path,
-                "profile directory identity changed before purge",
+                "managed profile directory identity changed",
             ))
         }
     }
@@ -243,7 +243,7 @@ impl Guard {
     }
 }
 
-fn same_volume(child: &Directory, base: &Directory) -> Result<(), Failure> {
+pub(crate) fn same_volume(child: &Directory, base: &Directory) -> Result<(), Failure> {
     if child.id.0 != base.id.0 {
         Err(refuse(
             &child.path,

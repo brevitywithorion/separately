@@ -13,6 +13,7 @@ mod badge;
 mod docs;
 mod platform;
 mod probe;
+mod profile_create;
 mod profile_purge;
 mod profile_template;
 mod recipes;
@@ -1371,7 +1372,8 @@ pub fn add_profile(
             reason: recipe.reason.clone(),
         });
     }
-    let _lock = StoreLock::acquire(base)?;
+    let store = StoreLock::acquire(base)?;
+    let base = store.root();
     let previous = load_store(base)?;
     let key = (app.to_string(), profile.to_string());
     if previous.contains_key(&key) {
@@ -1381,44 +1383,12 @@ pub fn add_profile(
             format!("profile {app}/{profile} already exists (remove it first)"),
         ));
     }
-    let dir = profile_dir(base, app, profile);
-    // A non-purge removal deliberately leaves data (and perhaps shared
-    // settings) behind. Creating a new profile must not overwrite it or
-    // silently reuse data without the original consent/link metadata.
-    match fs::symlink_metadata(&dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(metadata) if metadata.is_file() => {
-            return Err(Failure::PartialSetupRolledBack {
-                // Preserve the existing typed failure for an ordinary blocking
-                // file, without staging anything or truncating that file.
-                step: "commit".into(),
-                source: format!("profile path is an existing file: {}", dir.display()),
-            });
-        }
-        Ok(_) => return Err(Failure::RetainedProfile { path: dir }),
-        Err(error) => {
-            return Err(Failure::PartialSetupRolledBack {
-                step: "inspect profile path".into(),
-                source: error.to_string(),
-            })
-        }
-    }
     let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
-    let parent = dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| base.to_path_buf());
-    let stage = parent.join(format!(".staging-{profile}-{}", std::process::id()));
-    if let Err(e) = stage_profile(&stage, &recipe, badge) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(Failure::PartialSetupRolledBack {
-            step: "stage".into(),
-            source: e.to_string(),
-        });
-    }
+    let mut pending = profile_create::Creation::reserve(base, app, profile)?;
+    let dir = pending.path().to_path_buf();
     let mut next = previous.clone();
     next.insert(
-        key.clone(),
+        key,
         Entry {
             app: app.to_string(),
             profile: profile.to_string(),
@@ -1430,24 +1400,22 @@ pub fn add_profile(
             status: recipe.status.clone(),
         },
     );
-    if let Err(f) = save_store(base, &next) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(Failure::PartialSetupRolledBack {
-            step: "store".into(),
-            source: f.to_string(),
-        });
-    }
-    if let Err(e) = fs::rename(&stage, &dir) {
-        let _ = save_store(base, &previous);
-        let _ = fs::remove_dir_all(&stage);
-        return Err(Failure::PartialSetupRolledBack {
-            step: "commit".into(),
-            source: e.to_string(),
-        });
-    }
-    if let Err(f) = platform::after_commit(base, &dir, &recipe, profile) {
-        let _ = fs::remove_dir_all(&dir);
-        let _ = save_store(base, &previous);
+    let mut catalog_written = false;
+    let result = (|| {
+        pending.prepare(&recipe, badge)?;
+        pending.verify()?;
+        save_store(base, &next)?;
+        catalog_written = true;
+        pending.verify()?;
+        platform::after_commit(base, &dir, &recipe, profile)
+    })();
+    if let Err(f) = result {
+        if catalog_written {
+            // If the index cannot be restored, keep the directory it refers
+            // to rather than making an already incomplete setup worse.
+            save_store(base, &previous)?;
+        }
+        pending.rollback()?;
         return Err(f);
     }
     Ok(dir)
@@ -1925,11 +1893,6 @@ fn write_launcher_icons(dir: &Path, recipe: &Recipe, badge: Option<&str>) -> std
     #[cfg(target_os = "linux")]
     fs::write(dir.join("icon.png"), badged_png(rgb, 128))?;
     Ok(())
-}
-
-fn stage_profile(stage: &Path, recipe: &Recipe, badge: Option<&str>) -> std::io::Result<()> {
-    fs::create_dir_all(stage.join("data"))?;
-    write_launcher_icons(stage, recipe, badge)
 }
 
 fn check_store(base: &Path) -> Result<usize, String> {
