@@ -791,3 +791,145 @@ fn purge_accepts_the_explicit_store_alias_but_not_redirected_managed_children() 
     assert!(!base.join("profiles").join("cursor").join("alpha").exists());
     assert!(separately::load_store(&base).unwrap().is_empty());
 }
+
+#[test]
+fn launch_refuses_an_unrecognized_hardlinked_marker_without_touching_the_foreign_file() {
+    let store = home("launch-foreign-hardlink");
+    assert_eq!(code(&call(&store, &["add", "cursor", "alpha"])), 0);
+    let profile = store.join("profiles").join("cursor").join("alpha");
+    let foreign = store.join("unrelated-receipt");
+    std::fs::write(&foreign, b"unrelated original bytes").unwrap();
+    std::fs::hard_link(&foreign, profile.join("lock")).unwrap();
+    let binary = common::canary_app();
+    let out = call(
+        &store,
+        &[
+            "run",
+            "cursor",
+            "alpha",
+            "--binary-path",
+            binary.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code(&out), 21, "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read(&foreign).unwrap(),
+        b"unrelated original bytes"
+    );
+    assert_eq!(
+        std::fs::read(profile.join("lock")).unwrap(),
+        b"unrelated original bytes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_refuses_a_symbolic_marker_without_overwriting_its_target() {
+    let store = home("launch-redirected-marker");
+    assert_eq!(code(&call(&store, &["add", "cursor", "alpha"])), 0);
+    let profile = store.join("profiles").join("cursor").join("alpha");
+    let foreign = store.join("separate-owner-file");
+    std::fs::write(&foreign, b"foreign original bytes").unwrap();
+    let lock = profile.join("lock");
+    std::os::unix::fs::symlink(&foreign, &lock).unwrap();
+    let binary = common::canary_app();
+    let out = call(
+        &store,
+        &[
+            "run",
+            "cursor",
+            "alpha",
+            "--binary-path",
+            binary.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code(&out), 21, "{}", stderr(&out));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign original bytes");
+    assert_eq!(std::fs::read_link(lock).unwrap(), foreign);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn launch_refuses_redirected_data_and_does_not_publish_a_runtime_marker() {
+    let store = home("launch-redirected-data");
+    let foreign = home("launch-redirected-data-outside");
+    assert_eq!(code(&call(&store, &["add", "cursor", "alpha"])), 0);
+    let profile = store.join("profiles").join("cursor").join("alpha");
+    let data = profile.join("data");
+    std::fs::rename(&data, profile.join("original-data")).unwrap();
+    let sentinel = foreign.join("outside");
+    std::fs::write(&sentinel, b"foreign data").unwrap();
+    link_dir(&foreign, &data);
+    let binary = common::canary_app();
+    let out = call(
+        &store,
+        &[
+            "run",
+            "cursor",
+            "alpha",
+            "--binary-path",
+            binary.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code(&out), 21, "{}", stderr(&out));
+    assert!(!profile.join("lock").exists());
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"foreign data");
+    assert_eq!(std::fs::read_dir(foreign).unwrap().count(), 1);
+}
+
+#[test]
+fn recognized_legacy_markers_block_live_owners_but_stale_ones_can_be_replaced() {
+    let store = home("launch-legacy-marker");
+    assert_eq!(code(&call(&store, &["add", "cursor", "alpha"])), 0);
+    let lock = store
+        .join("profiles")
+        .join("cursor")
+        .join("alpha")
+        .join("lock");
+    let legacy = format!("{}\n", std::process::id());
+    std::fs::write(&lock, &legacy).unwrap();
+    let binary = common::canary_app();
+    let launch = || {
+        call(
+            &store,
+            &[
+                "run",
+                "cursor",
+                "alpha",
+                "--binary-path",
+                binary.to_str().unwrap(),
+            ],
+        )
+    };
+    let live = launch();
+    assert_eq!(code(&live), 30, "{}", stderr(&live));
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), legacy);
+    std::fs::write(&lock, "2147483646\n").unwrap();
+    let stale = launch();
+    assert_eq!(code(&stale), 0, "{}", stderr(&stale));
+    assert!(
+        !lock.exists(),
+        "runner should remove its own exact runtime marker"
+    );
+}
+
+#[test]
+fn completed_runner_leaves_a_replacement_runtime_marker_untouched() {
+    let store = home("launch-replaced-marker");
+    assert_eq!(code(&call(&store, &["add", "cursor", "alpha"])), 0);
+    let lock = store
+        .join("profiles")
+        .join("cursor")
+        .join("alpha")
+        .join("lock");
+    let guard = separately::ProfileRun::acquire(&store, "cursor", "alpha").unwrap();
+    let original = std::fs::read_to_string(&lock).unwrap();
+    assert_eq!(original.trim(), std::process::id().to_string());
+    let old = lock.with_file_name("old-lock");
+    std::fs::rename(&lock, &old).unwrap();
+    // Identical text alone still does not prove file ownership.
+    std::fs::write(&lock, &original).unwrap();
+    drop(guard);
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), original);
+}

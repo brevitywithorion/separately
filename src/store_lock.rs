@@ -477,6 +477,7 @@ mod inherited_lease_fixture {
             },
         );
         crate::save_store(&lab.0, &entries).unwrap();
+        fs::create_dir_all(crate::profile_dir(&lab.0, "cursor", "profile").join("data")).unwrap();
         let first = crate::ProfileRun::acquire(&lab.0, "cursor", "profile").unwrap();
         let mut child = Inheritor::spawn(&first._lock.0);
         assert!(matches!(

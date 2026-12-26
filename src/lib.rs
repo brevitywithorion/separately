@@ -16,6 +16,7 @@ mod probe;
 mod profile_purge;
 mod profile_template;
 mod recipes;
+mod runtime_marker;
 mod tray;
 mod vscode;
 
@@ -1269,9 +1270,7 @@ fn profile_lifecycle_lock(
 
 /// Owns the profile until the app (including its tracked process tree) stops.
 pub struct ProfileRun {
-    base: PathBuf,
-    app: String,
-    profile: String,
+    marker: runtime_marker::OwnedMarker,
     _lock: ExclusiveLease,
 }
 
@@ -1281,19 +1280,13 @@ impl ProfileRun {
         if !load_store(base)?.contains_key(&(app.to_string(), profile.to_string())) {
             return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));
         }
-        // Also honor a PID marker left by a running launcher from an older release.
-        let pids = locked_pids(base, app, profile);
-        if !pids.is_empty() {
-            return Err(Failure::ProfileLocked {
-                profile: profile_dir(base, app, profile),
-                pids,
-            });
-        }
-        lock_profile(base, app, profile, std::process::id())?;
+        let dir = profile_dir(base, app, profile);
+        // A recorded catalog entry is not permission to launch through a
+        // redirected profile data path or recreate data that has gone missing.
+        config_link::verify_data_directory(base, &dir.join("data"))?;
+        let marker = runtime_marker::OwnedMarker::publish(base, &dir, std::process::id())?;
         Ok(Self {
-            base: base.to_path_buf(),
-            app: app.to_string(),
-            profile: profile.to_string(),
+            marker,
             _lock: lock,
         })
     }
@@ -1301,49 +1294,31 @@ impl ProfileRun {
 
 impl Drop for ProfileRun {
     fn drop(&mut self) {
-        // End the legacy PID marker while holding the lifecycle lease. The
-        // field then explicitly unlocks after all profile work has stopped.
-        let _ = unlock_profile(&self.base, &self.app, &self.profile);
+        // The marker is removed only if it is still ours, before the native
+        // lifecycle lease releases. A foreign replacement must survive.
+        let _ = self.marker.release();
     }
 }
 
-/// Records that `pid` is using the profile, so purge refuses while it runs.
+/// Records an explicit lock for compatibility with existing library callers.
 pub fn lock_profile(base: &Path, app: &str, profile: &str, pid: u32) -> Result<(), Failure> {
-    let dir = profile_dir(base, app, profile);
-    fs::create_dir_all(&dir).map_err(|e| Failure::PartialSetupRolledBack {
-        step: "lock".into(),
-        source: e.to_string(),
-    })?;
-    fs::write(dir.join("lock"), format!("{pid}\n")).map_err(|e| Failure::PartialSetupRolledBack {
-        step: "lock".into(),
-        source: e.to_string(),
-    })
+    slug_profile(app)?;
+    slug_profile(profile)?;
+    runtime_marker::OwnedMarker::publish(base, &profile_dir(base, app, profile), pid).map(|_| ())
 }
 
 pub fn unlock_profile(base: &Path, app: &str, profile: &str) -> Result<(), Failure> {
-    let path = profile_dir(base, app, profile).join("lock");
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Failure::PartialSetupRolledBack {
-            step: "unlock".into(),
-            source: e.to_string(),
-        }),
-    }
+    slug_profile(app)?;
+    slug_profile(profile)?;
+    runtime_marker::remove_for_pid(base, &profile_dir(base, app, profile), std::process::id())
 }
 
 /// PIDs in the profile lockfile that are still alive, sorted.
 pub fn locked_pids(base: &Path, app: &str, profile: &str) -> Vec<u32> {
-    let path = profile_dir(base, app, profile).join("lock");
-    let mut pids: Vec<u32> = fs::read_to_string(path)
-        .map(|t| parse_pids(&t))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| pid_alive(*p))
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+    if slug_profile(app).is_err() || slug_profile(profile).is_err() {
+        return Vec::new();
+    }
+    runtime_marker::live_pids(base, &profile_dir(base, app, profile)).unwrap_or_default()
 }
 
 fn slug_profile(s: &str) -> Result<(), Failure> {
@@ -1493,7 +1468,7 @@ pub fn remove_profile(base: &Path, app: &str, profile: &str, purge: bool) -> Res
     let checked = profile_purge::Guard::capture(base, app, profile);
     let checked = if purge { Some(checked?) } else { checked.ok() };
     if purge && checked.as_ref().is_some_and(profile_purge::Guard::present) {
-        let pids = locked_pids(base, app, profile);
+        let pids = runtime_marker::live_pids(base, &profile_dir(base, app, profile))?;
         if !pids.is_empty() {
             return Err(Failure::ProfileLocked { profile: dir, pids });
         }
@@ -1888,7 +1863,7 @@ pub fn refresh_profile_launcher(base: &Path, app: &str, profile: &str) -> Result
         });
     }
     let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
-    let pids = locked_pids(base, app, profile);
+    let pids = runtime_marker::live_pids(base, &profile_dir(base, app, profile))?;
     if !pids.is_empty() {
         return Err(Failure::ProfileLocked { profile: dir, pids });
     }
@@ -2536,7 +2511,7 @@ pub fn link_profile(
         .get(&key)
         .ok_or_else(|| invalid("profile", 0, format!("no profile {app}/{profile}")))?;
     let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
-    let pids = locked_pids(base, app, profile);
+    let pids = runtime_marker::live_pids(base, &profile_dir(base, app, profile))?;
     if !pids.is_empty() {
         return Err(Failure::ProfileLocked {
             profile: profile_dir(base, app, profile),
@@ -2636,7 +2611,7 @@ pub fn unlink_profile(
         return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));
     };
     let _lifecycle = profile_lifecycle_lock(base, app, profile)?;
-    let pids = locked_pids(base, app, profile);
+    let pids = runtime_marker::live_pids(base, &profile_dir(base, app, profile))?;
     if !pids.is_empty() {
         return Err(Failure::ProfileLocked {
             profile: profile_dir(base, app, profile),
