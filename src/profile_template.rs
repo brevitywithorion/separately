@@ -94,17 +94,23 @@ fn expand_for(template: &str, profile: &str, windows: bool) -> String {
 
 // Only provision paths the recipe explicitly derives from this profile.
 // Literal paths and unrelated environment settings are never created.
-pub(crate) fn prepare_private_temp_dirs(
+pub(crate) fn prepare_private_recipe_dirs(
     base: &Path,
     data: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<(), Failure> {
     let mut targets = BTreeSet::new();
     for (name, template) in env {
-        let temp_var = ["TMPDIR", "TEMP", "TMP"]
-            .iter()
-            .any(|key| name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key)));
-        if !temp_var {
+        let private_dir_var = [
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "MOZ_APP_DATA",
+            "MOZ_LOCAL_APP_DATA",
+        ]
+        .iter()
+        .any(|key| name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key)));
+        if !private_dir_var {
             continue;
         }
         let Some(tail) = template.strip_prefix(PROFILE) else {
@@ -116,11 +122,11 @@ pub(crate) fn prepare_private_temp_dirs(
         let expanded = PathBuf::from(expand(template, data));
         let rel = expanded
             .strip_prefix(data)
-            .map_err(|_| refuse(&expanded, "temporary directory is outside the profile"))?;
+            .map_err(|_| refuse(&expanded, "recipe directory is outside the profile"))?;
         if tail.contains(PROFILE) || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(refuse(
                 &expanded,
-                "temporary directory must be a normal child of the profile",
+                "recipe directory must be a normal child of the profile",
             ));
         }
         if !rel.as_os_str().is_empty() {
@@ -133,7 +139,7 @@ pub(crate) fn prepare_private_temp_dirs(
 
     let io_failure = |path: &Path, error: io::Error| Failure::EnvUnsupported {
         missing: format!(
-            "cannot prepare profile temporary directory {}: {error}",
+            "cannot prepare private recipe directory {}: {error}",
             path.display()
         ),
         fix: "check the recipe and profile directory permissions, then run again".into(),
@@ -177,7 +183,7 @@ pub(crate) fn prepare_private_temp_dirs(
                 }
                 dir = Directory::read(&path, true)?;
             }
-            let pin = dir.ok_or_else(|| refuse(&path, "temporary directory disappeared"))?;
+            let pin = dir.ok_or_else(|| refuse(&path, "recipe directory disappeared"))?;
             same_volume(&pin, &pins[0])?;
             children.push(pin);
         }
@@ -224,6 +230,50 @@ mod tests {
             expand_arg("--proxy=https://host/a/%20", Path::new(".")).unwrap(),
             "--proxy=https://host/a/%20",
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gecko_recipe_directories_are_prepared_and_redirected_roots_are_refused() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "separately-gecko-roots-{}-{time}",
+            std::process::id()
+        ));
+        let work = root.join("work");
+        let personal = root.join("personal");
+        let foreign = root.join("foreign");
+        for path in [&work, &personal, &foreign] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(foreign.join("control"), "keep").unwrap();
+        let vars = BTreeMap::from([
+            (
+                "MOZ_APP_DATA".into(),
+                "{profile_dir}/firefox-roaming".into(),
+            ),
+            (
+                "MOZ_LOCAL_APP_DATA".into(),
+                "{profile_dir}/firefox-local".into(),
+            ),
+        ]);
+        prepare_private_recipe_dirs(&root, &work, &vars).unwrap();
+        assert!(work.join("firefox-roaming").is_dir());
+        assert!(work.join("firefox-local").is_dir());
+        symlink(&foreign, personal.join("firefox-roaming")).unwrap();
+        assert!(matches!(
+            prepare_private_recipe_dirs(&root, &personal, &vars),
+            Err(Failure::IsolationBreachRisk { .. })
+        ));
+        assert_eq!(fs::read_to_string(foreign.join("control")).unwrap(), "keep");
+        assert_eq!(foreign.read_dir().unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1120,7 +1120,14 @@ fn build_candidates(
                 "{profile_dir}".to_string(),
                 "--no-remote".to_string(),
             ];
-            let base_env = env_map(&[("SEPARATELY_PROFILE_DIR", "{profile_dir}")]);
+            // --profile selects the browsing profile, not Gecko's application
+            // roots. Inherited MOZ_*_APP_DATA can otherwise send crash reports
+            // and global settings into a different Firefox installation.
+            let base_env = env_map(&[
+                ("SEPARATELY_PROFILE_DIR", "{profile_dir}"),
+                ("MOZ_APP_DATA", "{profile_dir}/firefox-roaming"),
+                ("MOZ_LOCAL_APP_DATA", "{profile_dir}/firefox-local"),
+            ]);
             let caveats = vec!["Profile manager lockfile applies".to_string()];
             let mut profile_caveats = caveats.clone();
             if target_os == "windows" {
@@ -1142,7 +1149,7 @@ fn build_candidates(
                 tier: 2,
                 name: "gecko_profile_plus_env_isolation".into(),
                 args,
-                env: with_os_env(base_env),
+                env: with_os_env(base_env.clone()),
                 window_stamp: false,
                 caveats: profile_caveats.clone(),
             });
@@ -1150,7 +1157,7 @@ fn build_candidates(
                 tier: 3,
                 name: "os_isolation_only".into(),
                 args: vec![],
-                env: os_env_map(),
+                env: with_os_env(base_env),
                 window_stamp: false,
                 caveats,
             });
@@ -1477,6 +1484,16 @@ mod gecko_candidate_tests {
                 candidates[2].caveats.iter().all(|c| !c.contains("waits")),
                 "the fallback takes no launcher option: {os}"
             );
+            for candidate in candidates {
+                assert_eq!(
+                    candidate.env["MOZ_APP_DATA"],
+                    "{profile_dir}/firefox-roaming"
+                );
+                assert_eq!(
+                    candidate.env["MOZ_LOCAL_APP_DATA"],
+                    "{profile_dir}/firefox-local"
+                );
+            }
             let electron = build_candidates(Framework::Electron, &flags, os);
             assert!(electron
                 .iter()

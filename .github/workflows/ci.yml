@@ -26,6 +26,9 @@ jobs:
       - name: Validate disposable Scoop core layout
         shell: pwsh
         run: ./packaging/test-rehearsal-scoop-root.ps1
+      - name: Verify release rehearsal stamps only the package version
+        shell: pwsh
+        run: ./packaging/test-stamp-rehearsal-version.ps1
       - name: Test Linux package runtime dependencies
         run: bash packaging/test-linux-x64-depends.sh
       - name: Install Rust

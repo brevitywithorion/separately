@@ -582,6 +582,57 @@ fn strict_host_checkpoints_keep_teardown_and_app_writes_separate_without_waivers
     assert!(failures[2].ends_with("added ntuser.dat.LOG1"));
 }
 
+// Intentional pre-existing Firefox roots, independent of the broader host
+// snapshot. A real app probe must not inherit these unrelated destinations.
+struct AmbientFirefoxRoots {
+    dir: PathBuf,
+    before: FsSnapshot,
+}
+
+impl AmbientFirefoxRoots {
+    fn configure(command: &mut Command, out_dir: &Path) -> std::io::Result<Self> {
+        // The Linux probe masks the runner home but keeps /tmp writable.
+        // Place the controls where the uncorrected app really can write.
+        let parent = if cfg!(target_os = "linux") {
+            Path::new("/tmp")
+        } else {
+            out_dir
+        };
+        let dir = parent.join(format!("separately-firefox-ambient-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut roots = Self {
+            dir,
+            before: BTreeMap::new(),
+        };
+        for (key, child) in [("MOZ_APP_DATA", "roaming"), ("MOZ_LOCAL_APP_DATA", "local")] {
+            let path = roots.dir.join(child);
+            fs::create_dir(&path)?;
+            fs::write(
+                path.join("existing-profile.txt"),
+                b"foreign Firefox fixture",
+            )?;
+            command.env(key, path);
+        }
+        walk_snapshot(&roots.dir, &[], &mut roots.before);
+        Ok(roots)
+    }
+
+    fn compare(&self) -> Vec<String> {
+        let mut after = BTreeMap::new();
+        walk_snapshot(&self.dir, &[], &mut after);
+        snapshot_diff(&self.before, &after)
+            .into_iter()
+            .map(|diff| diff.replace(self.dir.to_string_lossy().as_ref(), "<foreign-gecko>"))
+            .collect()
+    }
+}
+
+impl Drop for AmbientFirefoxRoots {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 struct ProcEntry {
     pid: u32,
     command: String,
@@ -1062,6 +1113,14 @@ fn adversarial_probe_gauntlet() {
             ])
             .env("SEPARATELY_RECIPES_DIR", &recipes_dir)
             .env("SEPARATELY_GAUNTLET_API_KEY", &secret);
+        let ambient_firefox_roots = if spec.id == "firefox" {
+            Some(
+                AmbientFirefoxRoots::configure(&mut command, &out_dir)
+                    .expect("prepare disposable pre-existing Firefox roots"),
+            )
+        } else {
+            None
+        };
         checkpoint_host_writes(
             &format!("before {} on {os} (between probes)", spec.name),
             &mut host_before,
@@ -1137,6 +1196,16 @@ fn adversarial_probe_gauntlet() {
             &excludes,
             &mut failures,
         );
+
+        if let Some(roots) = ambient_firefox_roots {
+            let diffs = roots.compare();
+            if !diffs.is_empty() {
+                app_failures.push(format!(
+                    "Firefox modified pre-existing Gecko app-data roots: {}",
+                    diffs.join("; ")
+                ));
+            }
+        }
 
         let events = match validate_progress(&stderr_text, code) {
             Ok(events) => events,

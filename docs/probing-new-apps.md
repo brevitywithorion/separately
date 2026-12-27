@@ -115,6 +115,15 @@ Portable/unknown launchers are not inferred from the filename alone, and no
 recipe is marked verified from the fingerprint. Keep `--verify` enabled and
 check the host-write report on the platform where you will use it.
 
+Firefox's browsing profile and application data are separate. Gecko candidates
+replace inherited `MOZ_APP_DATA` and `MOZ_LOCAL_APP_DATA` with profile-owned
+paths, including when the browser has a separate `--profile` argument. This
+does not redirect every Windows process: the
+[Firefox 162.0.2 crash helper](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_2_RELEASE/toolkit/crashreporter/crash_helper_server/src/logging/env.rs)
+explicitly ignores that override on Windows, and a system-scheduled background
+agent can run outside the launch environment. Keep the Windows host-write
+gate enabled and treat those paths as unverified, not exclusions.
+
 ## Community recipe PR flow
 
 1. Run the probe and write the draft recipe (and keep the report):

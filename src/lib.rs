@@ -2323,7 +2323,7 @@ pub fn launch_profile(
     let _profile = ProfileRun::acquire(base, recipe_id, profile)?;
     let spec = plan_spec(&recipe, base, profile, opts.sandbox, Some(&exe))?;
     let data = profile_dir(base, &recipe.id, profile).join("data");
-    profile_template::prepare_private_temp_dirs(base, &data, &recipe.env)?;
+    profile_template::prepare_private_recipe_dirs(base, &data, &recipe.env)?;
     let job = Job::new()?;
     let warning = if opts.no_oauth_warn {
         None

@@ -573,10 +573,10 @@ fn configure_probe_environment(
     profile_dir: &Path,
     decoy_home: &Path,
 ) -> Result<(), Failure> {
-    // Probe the same profile-owned temp layout that the generated recipe
+    // Probe the same profile-owned directory layout that the generated recipe
     // will use on a real launch. Empty directories don't count as evidence
     // of app writes, and literal external paths are never provisioned.
-    crate::profile_template::prepare_private_temp_dirs(workspace, profile_dir, &strategy.env)?;
+    crate::profile_template::prepare_private_recipe_dirs(workspace, profile_dir, &strategy.env)?;
     cmd.env("HOME", decoy_home);
     cmd.env("USERPROFILE", decoy_home);
     cmd.env("APPDATA", decoy_home.join("AppData").join("Roaming"));
