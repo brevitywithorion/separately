@@ -46,7 +46,7 @@ disk usage and live state, with Launch, Purge and quick-create actions. It calls
 the same core launch, create and purge functions as the CLI. Linux needs a
 StatusNotifierWatcher host (KDE Plasma, XFCE, or a GNOME AppIndicator extension).
 
-Profiles live under the OS data dir (`$XDG_DATA_HOME/separately`, `%APPDATA%\separately`, `~/Library/Application Support/separately`; override with `SEPARATELY_HOME`).
+Profiles live under the OS data dir (`$XDG_DATA_HOME/separately`, `%APPDATA%\separately`, `~/Library/Application Support/separately`; override with `SEPARATELY_HOME`). A recipe can set `TMPDIR`, `TEMP`, or `TMP` to a subdirectory of `{profile_dir}`. Separately creates that private directory on launch if needed; dry runs leave it untouched, and literal external paths are not created.
 
 `remove` without `--purge` unregisters a profile but keeps its files. A later
 `add` using that same app and profile name refuses to overwrite the retained

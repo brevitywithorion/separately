@@ -993,3 +993,74 @@ fn add_never_overwrites_an_existing_unregistered_empty_directory() {
     assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 0);
     assert_eq!(std::fs::read(store.join("profiles.json")).unwrap(), before);
 }
+
+#[cfg(target_os = "linux")]
+fn temp_recipe_run(base: &Path, args: &[&str]) -> Output {
+    let recipes = base.join("recipes");
+    std::fs::create_dir_all(&recipes).unwrap();
+    std::fs::write(
+        recipes.join("temp-demo.yaml"),
+        "schema: 1\nid: temp-demo\nname: Temp demo\nstatus: untested\noauth_mode: none\n\
+         detect:\n  linux: [/usr/bin/mktemp]\nexecutables:\n  linux: [/usr/bin/mktemp]\n\
+         env:\n  TMPDIR: \"{profile_dir}/tmp/nested path\"\n\
+         verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
+    )
+    .unwrap();
+    bin()
+        .args(args)
+        .env("SEPARATELY_HOME", base)
+        .env("XDG_DATA_HOME", base)
+        .env("SEPARATELY_APPS_DIR", base)
+        .env("SEPARATELY_RECIPES_DIR", recipes)
+        .output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_launch_initializes_distinct_profile_temp_dirs_but_dry_run_does_not() {
+    let base = home("private-temp-init");
+    for profile in ["alpha", "beta"] {
+        let added = temp_recipe_run(&base, &["add", "temp-demo", profile]);
+        assert_eq!(code(&added), 0, "{}", stderr(&added));
+        let temp = base.join(format!("profiles/temp-demo/{profile}/data/tmp/nested path"));
+        let plan = temp_recipe_run(&base, &["run", "temp-demo", profile, "--dry-run", "--json"]);
+        assert_eq!(code(&plan), 0, "{}", stderr(&plan));
+        assert!(String::from_utf8_lossy(&plan.stdout).contains(&*temp.to_string_lossy()));
+        assert!(!temp.exists(), "dry run provisioned a temp directory");
+        let first = temp_recipe_run(&base, &["run", "temp-demo", profile]);
+        assert_eq!(code(&first), 0, "{}", stderr(&first));
+        let created =
+            |result: &Output| PathBuf::from(String::from_utf8_lossy(&result.stdout).trim());
+        let first_path = created(&first);
+        assert_eq!(first_path.parent(), Some(temp.as_path()));
+        assert!(first_path.is_file());
+        let again = temp_recipe_run(&base, &["run", "temp-demo", profile]);
+        assert_eq!(code(&again), 0, "{}", stderr(&again));
+        let again_path = created(&again);
+        assert_eq!(again_path.parent(), Some(temp.as_path()));
+        assert!(again_path.is_file());
+        assert_ne!(again_path, first_path);
+        assert!(
+            first_path.is_file(),
+            "reopen removed existing temp-state data"
+        );
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_temp_launch_does_not_provision_a_redirected_directory() {
+    let base = home("private-temp-redirect");
+    let added = temp_recipe_run(&base, &["add", "temp-demo", "alpha"]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let other = base.join("unrelated");
+    std::fs::create_dir(&other).unwrap();
+    link_dir(&other, &base.join("profiles/temp-demo/alpha/data/tmp"));
+    let start = temp_recipe_run(&base, &["run", "temp-demo", "alpha"]);
+    assert_eq!(code(&start), 21, "{}", stderr(&start));
+    assert!(!other.join("nested path").exists());
+    assert!(!base.join("profiles/temp-demo/alpha/lock").exists());
+    std::fs::remove_dir_all(base).unwrap();
+}

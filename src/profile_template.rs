@@ -1,4 +1,10 @@
-use std::path::Path;
+use crate::config_unlink::refuse;
+use crate::profile_purge::{same_volume, Directory};
+use crate::Failure;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 const PROFILE: &str = "{profile_dir}";
 
@@ -30,6 +36,101 @@ fn expand_for(template: &str, profile: &str, windows: bool) -> String {
         }
     }
     output
+}
+
+// Only provision paths the recipe explicitly derives from this profile.
+// Literal paths and unrelated environment settings are never created.
+pub(crate) fn prepare_private_temp_dirs(
+    base: &Path,
+    data: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), Failure> {
+    let mut targets = BTreeSet::new();
+    for (name, template) in env {
+        let temp_var = ["TMPDIR", "TEMP", "TMP"]
+            .iter()
+            .any(|key| name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key)));
+        if !temp_var {
+            continue;
+        }
+        let Some(tail) = template.strip_prefix(PROFILE) else {
+            continue;
+        };
+        if !(tail.starts_with('/') || (cfg!(windows) && tail.starts_with('\\'))) {
+            continue;
+        }
+        let expanded = PathBuf::from(expand(template, data));
+        let rel = expanded
+            .strip_prefix(data)
+            .map_err(|_| refuse(&expanded, "temporary directory is outside the profile"))?;
+        if tail.contains(PROFILE) || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(refuse(
+                &expanded,
+                "temporary directory must be a normal child of the profile",
+            ));
+        }
+        if !rel.as_os_str().is_empty() {
+            targets.insert(rel.to_path_buf());
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let io_failure = |path: &Path, error: io::Error| Failure::EnvUnsupported {
+        missing: format!(
+            "cannot prepare profile temporary directory {}: {error}",
+            path.display()
+        ),
+        fix: "check the recipe and profile directory permissions, then run again".into(),
+    };
+    let root = fs::canonicalize(base).map_err(|err| io_failure(base, err))?;
+    let root_pin = Directory::read(&root, true)?
+        .ok_or_else(|| refuse(&root, "profile store disappeared during launch"))?;
+    let relative_data = data
+        .strip_prefix(base)
+        .map_err(|_| refuse(data, "profile data is outside the store"))?;
+    let mut parent = root;
+    let mut pins = vec![root_pin];
+    for part in relative_data.components() {
+        parent.push(part);
+        let pin = Directory::read(&parent, true)?
+            .ok_or_else(|| refuse(&parent, "profile directory disappeared during launch"))?;
+        same_volume(&pin, &pins[0])?;
+        pins.push(pin);
+    }
+    for target in targets {
+        let mut path = parent.clone();
+        let mut children = Vec::new();
+        for part in target.components() {
+            pins.iter()
+                .chain(&children)
+                .try_for_each(Directory::unchanged)?;
+            path.push(part);
+            let mut dir = Directory::read(&path, true)?;
+            if dir.is_none() {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(io_failure(&path, err)),
+                }
+                dir = Directory::read(&path, true)?;
+            }
+            let pin = dir.ok_or_else(|| refuse(&path, "temporary directory disappeared"))?;
+            same_volume(&pin, &pins[0])?;
+            children.push(pin);
+        }
+        pins.iter()
+            .chain(&children)
+            .try_for_each(Directory::unchanged)?;
+    }
+    Ok(())
 }
 
 fn windows_separator(ch: char) -> char {
