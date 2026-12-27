@@ -1,5 +1,5 @@
 use crate::{
-    add_profile, builtin_recipes, launch_profile, load_store, locked_pids, profile_dir,
+    add_profile, launch_profile, load_store, locked_pids, profile_dir, recipes::all_recipes,
     remove_profile, Failure, RunOptions, Status,
 };
 use std::collections::BTreeSet;
@@ -96,22 +96,25 @@ fn next_profile_slug(existing: &BTreeSet<(String, String)>, app: &str) -> String
 /// this exact model, so all three platforms expose the same actions.
 pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
     let entries = load_store(base)?;
-    let recipes = builtin_recipes();
+    let recipes = all_recipes()?;
     let mut items = vec![TrayMenuItem::Header("Separately".into())];
     if entries.is_empty() {
         items.push(TrayMenuItem::Header("No profiles yet".into()));
     }
     for (app_id, profile) in entries.keys() {
-        let app_name = recipes
-            .iter()
-            .find(|r| r.id == *app_id)
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| app_id.clone());
+        let recipe = recipes.iter().find(|r| r.id == *app_id);
+        let app_name = recipe.map_or(app_id.as_str(), |r| r.name.as_str());
+        let runnable = recipe.is_some_and(|r| r.status != Status::Unsupported);
         let running = !locked_pids(base, app_id, profile).is_empty();
         let usage = format_bytes(disk_usage(&profile_dir(base, app_id, profile)));
         let state = if running { "running" } else { "stopped" };
+        let recipe_status = if runnable {
+            ""
+        } else {
+            " (recipe unavailable)"
+        };
         items.push(TrayMenuItem::Header(format!(
-            "{app_name} / {profile} - {usage} - {state}"
+            "{app_name} / {profile} - {usage} - {state}{recipe_status}"
         )));
         items.push(TrayMenuItem::Action {
             label: format!("Launch {app_name} ({profile})"),
@@ -119,7 +122,7 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
                 app: app_id.clone(),
                 profile: profile.clone(),
             },
-            enabled: !running,
+            enabled: runnable && !running,
         });
         items.push(TrayMenuItem::Action {
             label: format!("Purge {app_name} ({profile})"),
@@ -127,7 +130,7 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
                 app: app_id.clone(),
                 profile: profile.clone(),
             },
-            enabled: !running,
+            enabled: recipe.is_some() && !running,
         });
     }
     items.push(TrayMenuItem::Separator);

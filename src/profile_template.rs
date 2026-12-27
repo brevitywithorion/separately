@@ -109,13 +109,14 @@ pub(crate) fn prepare_private_temp_dirs(
             path.push(part);
             let mut dir = Directory::read(&path, true)?;
             if dir.is_none() {
-                let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
-                {
+                let created = {
                     use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                match builder.create(&path) {
+                    fs::DirBuilder::new().mode(0o700).create(&path)
+                };
+                #[cfg(not(unix))]
+                let created = fs::create_dir(&path);
+                match created {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(err) => return Err(io_failure(&path, err)),
