@@ -125,7 +125,11 @@ agent can run outside the launch environment. Keep the Windows host-write
 gate enabled and treat those paths as unverified, not exclusions.
 
 On Linux, the built-in Telegram launcher also starts the process from its
-managed profile directory. This is distinct from `-workdir`: the upstream
+managed profile directory. Generated Telegram recipes keep the same behavior.
+The probe checks the native work-directory capability before generic WebView2
+and verifies two live instances, since the native socket is keyed by working
+directory, not the embedded webview's data folder. Starting inside the private
+profile is still distinct from `-workdir`: the upstream
 [legacy migration](https://github.com/telegramdesktop/tdesktop/blob/v7.5.4/Telegram/SourceFiles/logs.cpp)
 can otherwise import and remove old files from the directory where the launch
 command was invoked. Use explicit file paths if a custom launcher passes files

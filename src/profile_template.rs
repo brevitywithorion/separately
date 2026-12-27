@@ -8,6 +8,18 @@ use std::path::{Component, Path, PathBuf};
 
 const PROFILE: &str = "{profile_dir}";
 
+/// Native Telegram-style workdir flag used by generated recipes too, not
+/// just the bundled recipe ID. An ambiguous repeated flag is not evidence
+/// of a profile-bound command.
+pub(crate) fn has_profile_workdir(args: &[String]) -> bool {
+    let mut positions = args
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| *value == "-workdir");
+    matches!(positions.next(), Some((i, _)) if args.get(i + 1).is_some_and(|value| value == PROFILE))
+        && positions.next().is_none()
+}
+
 pub(crate) const LIBREOFFICE_PROFILE_ARG: &str = "-env:UserInstallation={profile_dir_uri}";
 
 pub(crate) fn expand_arg(template: &str, profile: &Path) -> Result<String, Failure> {

@@ -500,7 +500,9 @@ pub fn bwrap_plan(
     let inputs = SandboxInputs {
         home: home.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
-        working_dir: (recipe.id == "telegram").then(|| data_dir.to_path_buf()),
+        working_dir: (recipe.id == "telegram"
+            || crate::profile_template::has_profile_workdir(&recipe.args))
+        .then(|| data_dir.to_path_buf()),
         exe: exe.to_string(),
         args,
         wayland,

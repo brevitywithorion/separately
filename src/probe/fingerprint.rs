@@ -11,6 +11,7 @@ pub enum Framework {
     WebView2,
     Gecko,
     LibreOffice,
+    TelegramDesktop,
     Qt,
     Gtk,
     Unknown,
@@ -25,6 +26,7 @@ impl Framework {
             Framework::WebView2 => "webview2",
             Framework::Gecko => "gecko",
             Framework::LibreOffice => "libreoffice",
+            Framework::TelegramDesktop => "telegram_desktop",
             Framework::Qt => "qt",
             Framework::Gtk => "gtk",
             Framework::Unknown => "unknown",
@@ -811,6 +813,21 @@ fn find_marker_rels(root_dirs: &[PathBuf], rels: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn is_telegram_desktop(target: &Target) -> bool {
+    let binary = &target.resolved_binary;
+    let Some(name) = binary.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    // An embedded WebView does not own Telegram's application profile or
+    // single-instance socket. Require both product and CLI evidence before
+    // choosing the native recipe; a filename alone is not sufficient.
+    ["telegram", "telegram.exe", "telegram-desktop"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+        && file_contains_any(binary, &[b"Telegram Desktop", b"TelegramDesktop"]).is_some()
+        && file_contains_any(binary, &[b"-workdir"]).is_some()
+}
+
 fn libreoffice_bootstrap(target: &Target) -> Option<PathBuf> {
     let name = target.resolved_binary.file_name()?.to_str()?;
     if !["soffice", "soffice.exe", "soffice.com"]
@@ -1162,6 +1179,36 @@ fn build_candidates(
                 caveats,
             });
         }
+        Framework::TelegramDesktop => {
+            let args = vec!["-workdir".into(), "{profile_dir}".into()];
+            let mut env = env_map(&[("SEPARATELY_PROFILE_DIR", "{profile_dir}")]);
+            if target_os == "windows" {
+                // Preserve a separate data folder for embedded WebViews too.
+                env.insert(
+                    "WEBVIEW2_USER_DATA_FOLDER".into(),
+                    "{profile_dir}/webview2".into(),
+                );
+            }
+            let caveats = vec![
+                "Works only with verified native Telegram workdir binding; system services may still write outside it".into(),
+            ];
+            out.push(CandidateStrategy {
+                tier: 1,
+                name: "telegram_workdir".into(),
+                args: args.clone(),
+                env: env.clone(),
+                window_stamp: false,
+                caveats: caveats.clone(),
+            });
+            out.push(CandidateStrategy {
+                tier: 2,
+                name: "telegram_workdir_plus_env_isolation".into(),
+                args,
+                env: with_os_env(env),
+                window_stamp: false,
+                caveats,
+            });
+        }
         Framework::LibreOffice => {
             out.push(CandidateStrategy {
                 tier: 2,
@@ -1299,10 +1346,15 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
         }
     }
 
-    let mut framework = libreoffice_bootstrap(&target).map(|bootstrap| {
-        matched.insert(bootstrap);
-        (Framework::LibreOffice, Confidence::High)
-    });
+    let mut framework = if is_telegram_desktop(&target) {
+        matched.insert(target.resolved_binary.clone());
+        Some((Framework::TelegramDesktop, Confidence::High))
+    } else {
+        libreoffice_bootstrap(&target).map(|bootstrap| {
+            matched.insert(bootstrap);
+            (Framework::LibreOffice, Confidence::High)
+        })
+    };
 
     if let Some((path, text)) = framework
         .is_none()
@@ -1443,8 +1495,10 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
     }
 
     let (framework, confidence) = framework.unwrap_or((Framework::Unknown, Confidence::Low));
-    let requires_verify = framework == Framework::LibreOffice
-        || confidence == Confidence::Low
+    let requires_verify = matches!(
+        framework,
+        Framework::LibreOffice | Framework::TelegramDesktop
+    ) || confidence == Confidence::Low
         || flags.contains("app_sandbox")
         || flags.contains("appimage_fuse");
     let candidate_strategies = build_candidates(framework, &flags, os_key());

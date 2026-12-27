@@ -691,6 +691,9 @@ fn linux_probe_in_bwrap(
             }
         }
     }
+    if crate::profile_template::has_profile_workdir(&strategy.args) {
+        cmd.arg("--chdir").arg(profile_dir);
+    }
     cmd.args(["--die-with-parent", "--"]);
     cmd.arg(binary);
     cmd.args(args);
@@ -701,6 +704,71 @@ fn linux_probe_in_bwrap(
 mod linux_probe_tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn probe_with_native_workdir_starts_inside_the_profile_in_real_bwrap() {
+        let Some(bwrap) = find_on_path("bwrap") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "hosted Linux must provide bwrap"
+            );
+            return;
+        };
+        let preflight = super::super::os_linux::probe_bwrap(&bwrap)
+            .args(["--", "/bin/true"])
+            .output()
+            .unwrap();
+        if !preflight.status.success() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "hosted bwrap: {preflight:?}"
+            );
+            return;
+        }
+        let lab = make_workdir().unwrap();
+        let host = lab.join("host-home");
+        let profile = lab.join("private-workdir");
+        let decoy = lab.join("decoy-home");
+        for path in [&host, &profile, &decoy] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let strategy = CandidateStrategy {
+            tier: 2,
+            name: "telegram_workdir_fixture".into(),
+            args: vec![
+                "-ec".into(),
+                r#"test "$1" = -workdir; test "$PWD" = "$2"; printf verified > local-receipt"#
+                    .into(),
+                "fixture".into(),
+                "-workdir".into(),
+                "{profile_dir}".into(),
+            ],
+            env: BTreeMap::new(),
+            window_stamp: false,
+            caveats: vec![],
+        };
+        let args = probe_args(&strategy, &profile).unwrap();
+        let result = linux_probe_in_bwrap(
+            &bwrap,
+            &host,
+            Path::new("/bin/sh"),
+            &strategy,
+            &profile,
+            &decoy,
+            &args,
+        )
+        .expect("assemble real bwrap command")
+        .output()
+        .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            fs::read(profile.join("local-receipt")).unwrap(),
+            b"verified"
+        );
+        assert!(!host.join("local-receipt").exists());
+        assert!(!decoy.join("local-receipt").exists());
+        fs::remove_dir_all(lab).unwrap();
+    }
 
     #[test]
     fn probe_private_devices_keep_null_usable_and_hide_host_home() {

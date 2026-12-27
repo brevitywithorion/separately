@@ -61,7 +61,8 @@ fn expected_pass(id: &str) -> bool {
     if matches!(id, "firefox" | "obsidian") {
         return true;
     }
-    cfg!(target_os = "linux") && matches!(id, "keepassxc" | "telegram")
+    (id == "telegram" && cfg!(any(target_os = "linux", windows)))
+        || (id == "keepassxc" && cfg!(target_os = "linux"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1259,6 +1260,14 @@ fn adversarial_probe_gauntlet() {
                 .as_ref()
                 .map(winning_strategy)
                 .unwrap_or_else(|| "unknown".into());
+            if spec.id == "telegram"
+                && !matches!(
+                    detail.as_str(),
+                    "telegram_workdir" | "telegram_workdir_plus_env_isolation"
+                )
+            {
+                app_failures.push("Telegram did not verify a native per-profile workdir".into());
+            }
             if let Some(report) = report.as_ref() {
                 let leaks = json_string_array(report, "leaked_paths");
                 if !leaks.is_empty() {

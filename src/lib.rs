@@ -1661,7 +1661,8 @@ pub fn build_command(
     let mut dir = profile_dir(base, &recipe.id, profile).join("data");
     // Linux Telegram's legacy importer reads and removes files relative to
     // the initial working directory even when -workdir sets its data root.
-    let needs_private_cwd = cfg!(target_os = "linux") && recipe.id == "telegram";
+    let needs_private_cwd = cfg!(target_os = "linux")
+        && (recipe.id == "telegram" || profile_template::has_profile_workdir(&recipe.args));
     let absolute_launch_path = |path: &Path| {
         std::path::absolute(path).map_err(|error| Failure::EnvUnsupported {
             missing: format!("cannot prepare Telegram's private launch path: {error}"),

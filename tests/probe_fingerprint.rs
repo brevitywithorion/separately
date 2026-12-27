@@ -35,6 +35,54 @@ fn exe_path(root: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn telegram_uses_native_profile_binding_not_embedded_webview_detection() {
+    let root = tmp("telegram-native-workdir");
+    let telegram = exe_path(&root, "Telegram");
+    let markers = b"MZ\0Telegram Desktop\0-workdir\0WebView2Loader.dll\0";
+    write_executable(&telegram, markers);
+    write_file(
+        &root.join("WebView2Loader.dll"),
+        b"embedded webview fixture",
+    );
+
+    let result = probe_path(&telegram).unwrap();
+    assert_eq!(result.framework.as_str(), "telegram_desktop");
+    assert!(result.requires_verify);
+    assert_eq!(result.candidate_strategies.len(), 2);
+    for strategy in &result.candidate_strategies {
+        assert_eq!(strategy.args, ["-workdir", "{profile_dir}"]);
+        assert_eq!(
+            strategy
+                .env
+                .get("WEBVIEW2_USER_DATA_FOLDER")
+                .map(String::as_str),
+            cfg!(windows).then_some("{profile_dir}/webview2")
+        );
+    }
+    let yaml = render_recipe(&result, &result.candidate_strategies[0], "custom-telegram").unwrap();
+    let recipe = parse_recipe(&yaml).unwrap();
+    let plan = build_command(&recipe, &root, "work", false, Some(&telegram)).unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            plan.working_dir,
+            Some(root.join("profiles/custom-telegram/work/data"))
+        );
+    }
+
+    let decoy = exe_path(&root, "not-telegram");
+    write_executable(&decoy, markers);
+    assert_ne!(
+        probe_path(&decoy).unwrap().framework.as_str(),
+        "telegram_desktop"
+    );
+    write_executable(&telegram, b"MZ\0Telegram Desktop\0WebView2Loader.dll\0");
+    assert_ne!(
+        probe_path(&telegram).unwrap().framework.as_str(),
+        "telegram_desktop"
+    );
+}
+
+#[test]
 fn libreoffice_bootstrap_requires_matching_launcher_and_product() {
     let root = tmp("libreoffice-bootstrap");
     let program = root.join("program");
