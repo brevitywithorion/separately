@@ -7,7 +7,9 @@ canary. Install the vendor app separately before launching it.
 For the tarball, unpack it into a directory you own. Run `./separately --version`
 or put `separately` on your PATH. On Debian or Ubuntu, once you have verified
 the package's published SHA-256, install the local .deb with your package
-manager. Only use the x86-64 artifact on a compatible GNU/Linux system.
+manager. The DEB declares the minimum glibc version required by the built
+executable. Inspect it with `dpkg-deb -f separately-vVERSION-x86_64-unknown-linux-gnu.deb Depends`.
+The tarball carries the same executable and has the same runtime requirements.
 
 Try the launcher without starting any application:
 

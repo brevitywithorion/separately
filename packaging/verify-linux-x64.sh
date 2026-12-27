@@ -25,6 +25,8 @@ tar --numeric-owner -tvzf "$asset.tar.gz" |
 test "$(dpkg-deb -f "$asset.deb" Package)" = separately
 test "$(dpkg-deb -f "$asset.deb" Version)" = "$version"
 test "$(dpkg-deb -f "$asset.deb" Architecture)" = amd64
+expected_depends="$(bash "$here/linux-x64-depends.sh" "$binary")"
+test "$(dpkg-deb -f "$asset.deb" Depends)" = "$expected_depends"
 dpkg-deb --fsys-tarfile "$asset.deb" | tar -tf - | sed '/\/$/d' | LC_ALL=C sort > "$scratch/deb-files"
 printf '%s\n' ./usr/bin/separately ./usr/share/doc/separately/README.md ./usr/share/doc/separately/copyright | diff - "$scratch/deb-files"
 dpkg-deb --fsys-tarfile "$asset.deb" | tar --numeric-owner -tvf - |
