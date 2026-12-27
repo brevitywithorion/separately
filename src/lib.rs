@@ -1606,40 +1606,42 @@ pub struct CommandSpec {
     pub working_dir: Option<PathBuf>,
 }
 
+fn absolute_launch_path(path: &Path) -> Result<PathBuf, Failure> {
+    std::path::absolute(path).map_err(|error| Failure::EnvUnsupported {
+        missing: format!("cannot resolve launch path {}: {error}", path.display()),
+        fix: "check the current directory and use an absolute executable or profile path".into(),
+    })
+}
+
 /// Finds the app binary: an explicit override first (must be a file), then the
 /// recipe's candidates for this OS (absolute paths directly, bare names on
-/// PATH). Missing => BinaryNotFound listing every path probed.
+/// PATH). Returns an absolute path so spawn uses the same candidate we checked.
 pub fn resolve_executable(
     recipe: &Recipe,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, Failure> {
-    if let Some(p) = override_path {
-        if p.is_file() {
-            platform::check_supported(p)?;
-            if recipe.id == "vscode" {
-                vscode::check_profile_data_override(Some(p))?;
-            }
-            return Ok(p.to_path_buf());
+    let selected = if let Some(path) = override_path {
+        let absolute = absolute_launch_path(path)?;
+        if !absolute.is_file() {
+            return Err(Failure::BinaryNotFound {
+                app: recipe.id.clone(),
+                checked: vec![path.to_path_buf()],
+            });
         }
-        return Err(Failure::BinaryNotFound {
-            app: recipe.id.clone(),
-            checked: vec![p.to_path_buf()],
-        });
-    }
-    let (found, checked) = platform::resolve(recipe);
-    match found {
-        Some(p) => {
-            platform::check_supported(&p)?;
-            if recipe.id == "vscode" {
-                vscode::check_profile_data_override(Some(&p))?;
-            }
-            Ok(p)
-        }
-        None => Err(Failure::BinaryNotFound {
+        absolute
+    } else {
+        let (found, checked) = platform::resolve(recipe);
+        let found = found.ok_or_else(|| Failure::BinaryNotFound {
             app: recipe.id.clone(),
             checked,
-        }),
+        })?;
+        absolute_launch_path(&found)?
+    };
+    platform::check_supported(&selected)?;
+    if recipe.id == "vscode" {
+        vscode::check_profile_data_override(Some(&selected))?;
     }
+    Ok(selected)
 }
 
 struct PreparedCommand {
@@ -1674,20 +1676,17 @@ fn build_launch_command(
             reason: recipe.reason.clone(),
         });
     }
+    // Previews resolve an explicit path against the caller's directory,
+    // but keep working for a proposed executable that is not installed yet.
+    let binary_path = binary_path.map(absolute_launch_path).transpose()?;
     if recipe.id == "vscode" {
-        vscode::check_profile_data_override(binary_path)?;
+        vscode::check_profile_data_override(binary_path.as_deref())?;
     }
     let mut dir = profile_dir(base, &recipe.id, profile).join("data");
     // Linux Telegram's legacy importer reads and removes files relative to
     // the initial working directory even when -workdir sets its data root.
     let needs_private_cwd = cfg!(target_os = "linux")
         && (recipe.id == "telegram" || profile_template::has_profile_workdir(&recipe.args));
-    let absolute_launch_path = |path: &Path| {
-        std::path::absolute(path).map_err(|error| Failure::EnvUnsupported {
-            missing: format!("cannot prepare Telegram's private launch path: {error}"),
-            fix: "check the executable and managed profile directory, then try again".into(),
-        })
-    };
     let working_dir = if needs_private_cwd {
         dir = absolute_launch_path(&dir)?;
         Some(dir.clone())
@@ -1695,10 +1694,17 @@ fn build_launch_command(
         None
     };
     let exe = match binary_path {
-        Some(path) if needs_private_cwd => {
-            absolute_launch_path(path)?.to_string_lossy().into_owned()
+        // The bubblewrap plan uses UTF-8 arguments for its read-only bind and
+        // target. Refuse rather than rendering a different filesystem path.
+        Some(path) if sandbox => {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| Failure::EnvUnsupported {
+                    missing: "the sandboxed executable path is not valid Unicode".into(),
+                    fix: "choose a Unicode path for the sandboxed executable".into(),
+                })?
         }
-        Some(p) => p.to_string_lossy().into_owned(),
+        Some(path) => path.to_string_lossy().into_owned(),
         None => recipe
             .executables
             .get(os_key())
@@ -2433,7 +2439,9 @@ pub fn launch_profile(
         }
         None => (spec, None),
     };
-    let mut cmd = Command::new(bwrap.as_deref().unwrap_or_else(|| Path::new(&spec.program)));
+    // The display plan is text; execute the validated native path directly,
+    // without searching PATH again or replacing non-Unicode bytes.
+    let mut cmd = Command::new(bwrap.as_deref().unwrap_or(exe.as_path()));
     if let Some(path) = &spec.working_dir {
         // Recheck before selecting the directory, rather than trusting stale
         // launcher output or following a redirected profile root.

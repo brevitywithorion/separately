@@ -461,6 +461,140 @@ fn tray_refuses_a_corrupt_store_before_opening_the_ui() {
     assert_eq!(corrupt_backups(&h).len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn relative_binary_override_runs_the_installation_shown_in_the_preview() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = home("relative-binary-selection");
+    let store = root.join("store");
+    let selected = root.join("selected installation");
+    let alternate = root.join("another installation");
+    let receipt = root.join("launch.txt");
+    for (directory, name) in [(&selected, "selected"), (&alternate, "other")] {
+        std::fs::create_dir(directory).unwrap();
+        let executable = directory.join("cursor");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf '%s' {name} > \"$APP_TEST_RECEIPT\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let invoke = |args: &[&str]| {
+        bin()
+            .current_dir(&selected)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_APPS_DIR", &root)
+            .env("XDG_DATA_HOME", &root)
+            .env("APP_TEST_RECEIPT", &receipt)
+            .env("PATH", &alternate)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let setup = invoke(&["add", "cursor", "alpha"]);
+    assert_eq!(code(&setup), 0, "{}", stderr(&setup));
+
+    let launched = invoke(&["run", "cursor", "alpha", "--binary-path", "cursor"]);
+    assert_eq!(code(&launched), 0, "{}", stderr(&launched));
+    assert_eq!(
+        std::fs::read_to_string(&receipt).unwrap(),
+        "selected",
+        "launch must use the selected installation, not a same-named installation from PATH"
+    );
+    std::fs::remove_file(&receipt).unwrap();
+
+    for args in [
+        vec![
+            "plan",
+            "cursor",
+            "alpha",
+            "--binary-path",
+            "cursor",
+            "--json",
+        ],
+        vec![
+            "run",
+            "cursor",
+            "alpha",
+            "--binary-path=cursor",
+            "--dry-run",
+            "--json",
+        ],
+    ] {
+        let preview = invoke(&args);
+        assert_eq!(code(&preview), 0, "{}", stderr(&preview));
+        let output = String::from_utf8(preview.stdout).unwrap();
+        assert!(
+            output.contains(selected.join("cursor").to_str().unwrap()),
+            "{output}"
+        );
+        assert!(!receipt.exists(), "preview launched the app");
+    }
+
+    let draft = invoke(&[
+        "plan",
+        "cursor",
+        "alpha",
+        "--binary-path",
+        "not-installed",
+        "--json",
+    ]);
+    assert_eq!(code(&draft), 0, "{}", stderr(&draft));
+    assert!(String::from_utf8(draft.stdout)
+        .unwrap()
+        .contains(selected.join("not-installed").to_str().unwrap()));
+    let missing = invoke(&["run", "cursor", "alpha", "--binary-path", "not-installed"]);
+    assert_eq!(code(&missing), 10, "{}", stderr(&missing));
+    assert!(!receipt.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn path_discovery_preserves_native_filename_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = home("native-path-selection");
+    let store = root.join("store");
+    let install = std::ffi::OsStr::from_bytes(b"install-\xff");
+    let receipt = root.join("launch.txt");
+    let actual = root.join(install);
+    std::fs::create_dir(&actual).unwrap();
+    let executable = actual.join("cursor");
+    std::fs::write(
+        &executable,
+        b"#!/bin/sh\nprintf 'selected' > \"$APP_TEST_RECEIPT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |args: &[&str]| {
+        bin()
+            .current_dir(&root)
+            .env("SEPARATELY_HOME", &store)
+            .env("XDG_DATA_HOME", &root)
+            .env("APP_TEST_RECEIPT", &receipt)
+            .env("PATH", install)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let setup = invoke(&["add", "cursor", "alpha"]);
+    assert_eq!(code(&setup), 0, "{}", stderr(&setup));
+    let launched = invoke(&["run", "cursor", "alpha"]);
+    assert_eq!(code(&launched), 0, "{}", stderr(&launched));
+    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "selected");
+    std::fs::remove_file(&receipt).unwrap();
+
+    // The current sandbox plan accepts UTF-8 only. It must not substitute a
+    // different filename or fall through to the ordinary launcher.
+    let sandbox = invoke(&["run", "cursor", "alpha", "--sandbox"]);
+    assert_eq!(code(&sandbox), 11, "{}", stderr(&sandbox));
+    assert!(stderr(&sandbox).contains("executable path is not valid Unicode"));
+    assert!(!receipt.exists());
+}
+
 #[test]
 fn version_flag_prints_the_package_version() {
     let h = home("version");
