@@ -1603,6 +1603,7 @@ pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub working_dir: Option<PathBuf>,
 }
 
 /// Finds the app binary: an explicit override first (must be a file), then the
@@ -1657,8 +1658,26 @@ pub fn build_command(
     if recipe.id == "vscode" {
         vscode::check_profile_data_override(binary_path)?;
     }
-    let dir = profile_dir(base, &recipe.id, profile).join("data");
+    let mut dir = profile_dir(base, &recipe.id, profile).join("data");
+    // Linux Telegram's legacy importer reads and removes files relative to
+    // the initial working directory even when -workdir sets its data root.
+    let needs_private_cwd = cfg!(target_os = "linux") && recipe.id == "telegram";
+    let absolute_launch_path = |path: &Path| {
+        std::path::absolute(path).map_err(|error| Failure::EnvUnsupported {
+            missing: format!("cannot prepare Telegram's private launch path: {error}"),
+            fix: "check the executable and managed profile directory, then try again".into(),
+        })
+    };
+    let working_dir = if needs_private_cwd {
+        dir = absolute_launch_path(&dir)?;
+        Some(dir.clone())
+    } else {
+        None
+    };
     let exe = match binary_path {
+        Some(path) if needs_private_cwd => {
+            absolute_launch_path(path)?.to_string_lossy().into_owned()
+        }
         Some(p) => p.to_string_lossy().into_owned(),
         None => recipe
             .executables
@@ -1718,12 +1737,14 @@ pub fn build_command(
             program: "bwrap".into(),
             args: bargs,
             env,
+            working_dir,
         });
     }
     Ok(CommandSpec {
         program: exe,
         args,
         env,
+        working_dir,
     })
 }
 
@@ -2153,6 +2174,7 @@ pub fn plan_json(
 ) -> Result<String, Failure> {
     let spec = plan_spec(recipe, base, profile, sandbox, binary_path)?;
     let binary = match binary_path {
+        Some(_) if spec.working_dir.is_some() && !sandbox => spec.program.clone(),
         Some(p) => p.display().to_string(),
         None => spec.program.clone(),
     };
@@ -2188,8 +2210,14 @@ pub fn plan_json(
     };
     #[cfg(target_os = "windows")]
     let wrapper = String::new();
+    let working_dir = spec.working_dir.as_ref().map_or_else(String::new, |path| {
+        format!(
+            ",\"working_dir\":\"{}\"",
+            json_escape(&path.to_string_lossy())
+        )
+    });
     Ok(format!(
-        "{{\"app\":\"{}\",\"args\":[{}],\"binary\":\"{}\",\"data_dir\":\"{}\",\"env\":[{}],\"isolation_mode\":\"{}\",\"oauth_guidance\":\"{}\",\"oauth_mode\":\"{}\",\"profile\":\"{}\"{}}}\n",
+        "{{\"app\":\"{}\",\"args\":[{}],\"binary\":\"{}\",\"data_dir\":\"{}\",\"env\":[{}],\"isolation_mode\":\"{}\",\"oauth_guidance\":\"{}\",\"oauth_mode\":\"{}\",\"profile\":\"{}\"{}{}}}\n",
         json_escape(&recipe.id),
         args.join(","),
         json_escape(&binary),
@@ -2200,6 +2228,7 @@ pub fn plan_json(
         oauth,
         json_escape(profile),
         wrapper,
+        working_dir,
     ))
 }
 
@@ -2348,6 +2377,12 @@ pub fn launch_profile(
         }
     }
     let mut cmd = Command::new(&spec.program);
+    if let Some(path) = &spec.working_dir {
+        // Recheck before selecting the directory, rather than trusting stale
+        // launcher output or following a redirected profile root.
+        config_link::verify_data_directory(base, &data)?;
+        cmd.current_dir(path);
+    }
     cmd.args(&spec.args);
     for (k, v) in &spec.env {
         cmd.env(k, v);

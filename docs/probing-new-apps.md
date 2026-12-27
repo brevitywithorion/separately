@@ -124,6 +124,13 @@ explicitly ignores that override on Windows, and a system-scheduled background
 agent can run outside the launch environment. Keep the Windows host-write
 gate enabled and treat those paths as unverified, not exclusions.
 
+On Linux, the built-in Telegram launcher also starts the process from its
+managed profile directory. This is distinct from `-workdir`: the upstream
+[legacy migration](https://github.com/telegramdesktop/tdesktop/blob/v7.5.4/Telegram/SourceFiles/logs.cpp)
+can otherwise import and remove old files from the directory where the launch
+command was invoked. Use explicit file paths if a custom launcher passes files
+to Telegram. This is not a Windows host-write guarantee.
+
 ## Community recipe PR flow
 
 1. Run the probe and write the draft recipe (and keep the report):

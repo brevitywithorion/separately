@@ -15,6 +15,127 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn telegram_launcher_uses_private_cwd_and_preserves_callers_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tmp("telegram-private-cwd");
+    let cwd = root.join("caller with files");
+    let store = root.join("private profile store");
+    let menu = root.join("menu");
+    let recipes = root.join("recipes");
+    fs::create_dir_all(cwd.join("tdata")).unwrap();
+    for item in ["data", "data_config", "tdata/config"] {
+        fs::write(cwd.join(item), format!("unrelated caller: {item}")).unwrap();
+    }
+    let bin = cwd.join("telegram-fixture");
+    fs::write(
+        &bin,
+        "#!/bin/sh\n[ \"$1\" = -workdir ] && [ \"$PWD\" = \"$2\" ] || exit 7\n\
+         [ ! -f data ] && [ ! -f data_config ] && [ ! -f tdata/config ] || exit 8\n\
+         printf '%s\\n' \"$PWD\" > launch-receipt\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .current_dir(&cwd)
+            .args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_RECIPES_DIR", &recipes)
+            .env("XDG_DATA_HOME", &menu)
+            .output()
+            .unwrap()
+    };
+    for profile in ["work", "personal"] {
+        let expected = store.join("profiles/telegram").join(profile).join("data");
+        let add = invoke(&["add", "telegram", profile]);
+        assert!(add.status.success(), "{add:?}");
+        let plan = invoke(&[
+            "plan",
+            "telegram",
+            profile,
+            "--json",
+            "--binary-path",
+            "./telegram-fixture",
+        ]);
+        assert!(plan.status.success(), "{plan:?}");
+        assert!(
+            String::from_utf8_lossy(&plan.stdout)
+                .contains(&format!("\"binary\":\"{}\"", bin.display())),
+            "{plan:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&plan.stdout)
+                .contains(&format!("\"working_dir\":\"{}\"", expected.display())),
+            "{plan:?}"
+        );
+        for _ in 0..2 {
+            let run = invoke(&[
+                "run",
+                "telegram",
+                profile,
+                "--binary-path",
+                "./telegram-fixture",
+            ]);
+            assert!(run.status.success(), "{run:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(expected.join("launch-receipt"))
+                .unwrap()
+                .trim(),
+            expected.to_str().unwrap()
+        );
+    }
+    let protected = store.join("profiles/telegram/work/data");
+    let retained = protected.with_file_name("retained");
+    fs::rename(&protected, &retained).unwrap();
+    std::os::unix::fs::symlink(&cwd, &protected).unwrap();
+    let refused = invoke(&[
+        "run",
+        "telegram",
+        "work",
+        "--binary-path",
+        "./telegram-fixture",
+    ]);
+    assert_eq!(refused.status.code(), Some(21), "{refused:?}");
+    assert!(!cwd.join("launch-receipt").exists());
+    for item in ["data", "data_config", "tdata/config"] {
+        assert_eq!(
+            fs::read_to_string(cwd.join(item)).unwrap(),
+            format!("unrelated caller: {item}")
+        );
+    }
+}
+
+#[test]
+fn telegram_sandbox_explicitly_chooses_the_mounted_private_working_dir() {
+    let data = PathBuf::from("/tmp/separately-test/private-data");
+    let home = data.join("home");
+    let args = sandbox_args(&SandboxInputs {
+        home,
+        data_dir: data.clone(),
+        working_dir: Some(data.clone()),
+        exe: "/usr/bin/telegram-desktop".into(),
+        args: vec!["-workdir".into(), data.to_string_lossy().into_owned()],
+        wayland: None,
+        x11: false,
+        dri: false,
+        dbus_host: None,
+        dbus_sandbox: None,
+        exe_ro_bind: None,
+        extra_binds: vec![],
+        lang: "C.UTF-8".into(),
+        env: vec![],
+    });
+    let cwd = args.iter().position(|arg| arg == "--chdir").unwrap();
+    assert_eq!(args[cwd + 1], data.to_str().unwrap());
+    assert_eq!(args[cwd + 2], "--");
+    assert!(args[..cwd]
+        .windows(3)
+        .any(|args| { args == ["--bind", data.to_str().unwrap(), data.to_str().unwrap()] }));
+}
+
 /// Parallel tests can inherit a writable descriptor while another test copies
 /// the binary, so exec can briefly return ETXTBSY after fs::copy returns.
 fn run_copied_binary(
@@ -180,6 +301,7 @@ fn tray_handshakes_with_a_real_session_bus_and_reports_missing_watcher() {
 #[test]
 fn sandbox_args_are_a_golden_snapshot() {
     let i = SandboxInputs {
+        working_dir: None,
         home: PathBuf::from("/s/home"),
         data_dir: PathBuf::from("/s/data"),
         exe: "cursor".into(),
@@ -273,6 +395,7 @@ fn sandbox_args_are_a_golden_snapshot() {
 
     let home_file = PathBuf::from("/home/runner/.config/settings.json");
     let mut with_link = SandboxInputs {
+        working_dir: None,
         extra_binds: vec![home_file.clone()],
         ..i
     };
@@ -296,6 +419,7 @@ fn sandbox_args_are_a_golden_snapshot() {
 #[test]
 fn sandbox_args_forward_recipe_env_via_setenv() {
     let i = SandboxInputs {
+        working_dir: None,
         home: PathBuf::from("/s/home"),
         data_dir: PathBuf::from("/s/data"),
         exe: "code".into(),

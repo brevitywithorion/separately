@@ -339,6 +339,7 @@ pub fn check_supported(_target: &Path) -> Result<(), Failure> {
 pub struct SandboxInputs {
     pub home: PathBuf,
     pub data_dir: PathBuf,
+    pub working_dir: Option<PathBuf>,
     pub exe: String,
     pub args: Vec<String>,
     pub wayland: Option<PathBuf>,
@@ -442,6 +443,9 @@ pub fn sandbox_args(i: &SandboxInputs) -> Vec<String> {
     for (key, value) in &i.env {
         a.extend(["--setenv".into(), key.clone(), value.clone()]);
     }
+    if let Some(path) = &i.working_dir {
+        a.extend(["--chdir".into(), path.to_string_lossy().into_owned()]);
+    }
     a.push("--".into());
     a.push(i.exe.clone());
     a.extend(i.args.clone());
@@ -458,7 +462,7 @@ fn runtime_uid() -> Option<String> {
 
 /// Collects the host-side inputs the sandbox needs and builds the bwrap argv.
 pub fn bwrap_plan(
-    _recipe: &Recipe,
+    recipe: &Recipe,
     data_dir: &Path,
     home: &Path,
     exe: &str,
@@ -496,6 +500,7 @@ pub fn bwrap_plan(
     let inputs = SandboxInputs {
         home: home.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
+        working_dir: (recipe.id == "telegram").then(|| data_dir.to_path_buf()),
         exe: exe.to_string(),
         args,
         wayland,
