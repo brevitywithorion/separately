@@ -505,6 +505,83 @@ fn snapshot_diff(before: &FsSnapshot, after: &FsSnapshot) -> Vec<String> {
     diffs
 }
 
+/// Keep the existing zero-mutation rule, but separate pre-launch/app/cleanup
+/// intervals so the report doesn't attribute an observer action to the next
+/// executable. Never ignore a path or discard changes between attempts.
+fn checkpoint_host_writes(
+    phase: &str,
+    baseline: &mut FsSnapshot,
+    excludes: &[PathBuf],
+    failures: &mut Vec<String>,
+) {
+    match host_snapshot(excludes) {
+        Ok(snapshot) => checkpoint_snapshot(phase, baseline, snapshot, failures),
+        Err(error) => failures.push(format!("{phase}: cannot snapshot host: {error}")),
+    }
+}
+
+fn checkpoint_snapshot(
+    phase: &str,
+    baseline: &mut FsSnapshot,
+    observed: FsSnapshot,
+    failures: &mut Vec<String>,
+) {
+    let diffs = snapshot_diff(baseline, &observed);
+    if !diffs.is_empty() {
+        failures.push(format!(
+            "{phase}: host HOME/APPDATA/USERPROFILE changed: {}",
+            diffs
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    *baseline = observed;
+}
+
+#[test]
+fn strict_host_checkpoints_keep_teardown_and_app_writes_separate_without_waivers() {
+    let mut baseline = FsSnapshot::new();
+    let mut failures = Vec::new();
+    let mut observed = FsSnapshot::from([("StartupProfileData-NonInteractive".into(), (0, 1, 1))]);
+    checkpoint_snapshot(
+        "observer baseline",
+        &mut baseline,
+        observed.clone(),
+        &mut failures,
+    );
+    checkpoint_snapshot(
+        "before Firefox",
+        &mut baseline,
+        observed.clone(),
+        &mut failures,
+    );
+    observed.insert("app-profile-state".into(), (0, 2, 2));
+    checkpoint_snapshot(
+        "Firefox running probe",
+        &mut baseline,
+        observed.clone(),
+        &mut failures,
+    );
+    observed.insert("ntuser.dat.LOG1".into(), (0, 3, 3));
+    checkpoint_snapshot(
+        "Firefox process observation and cleanup",
+        &mut baseline,
+        observed.clone(),
+        &mut failures,
+    );
+    checkpoint_snapshot("before Telegram", &mut baseline, observed, &mut failures);
+    assert_eq!(failures.len(), 3);
+    assert!(failures[0].starts_with("observer baseline:"));
+    assert!(failures[0].ends_with("added StartupProfileData-NonInteractive"));
+    assert!(failures[1].starts_with("Firefox running probe:"));
+    assert!(failures[1].ends_with("added app-profile-state"));
+    assert!(failures[2].starts_with("Firefox process observation and cleanup:"));
+    assert!(failures[2].ends_with("added ntuser.dat.LOG1"));
+}
+
 struct ProcEntry {
     pid: u32,
     command: String,
@@ -565,30 +642,123 @@ fn process_list() -> Result<Vec<ProcEntry>, String> {
 
 #[cfg(windows)]
 fn process_list() -> Result<Vec<ProcEntry>, String> {
-    let script =
-        r#"Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }"#;
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .map_err(|err| format!("cannot run powershell: {err}"))?;
-    if !output.status.success() {
-        return Err("powershell failed while listing processes".into());
+    use windows::core::{w, BSTR, HRESULT, PCWSTR, VARIANT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+    use windows::Win32::System::Wmi::{
+        IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_CONNECT_USE_MAX_WAIT,
+        WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_TIMEDOUT,
+    };
+
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) {
+            // Balance CoInitializeEx on this thread after dropping WMI objects.
+            unsafe { CoUninitialize() };
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        let Some((pid_text, command)) = line.split_once('|') else {
-            continue;
-        };
-        let Ok(pid) = pid_text.trim().parse::<u32>() else {
-            continue;
-        };
-        entries.push(ProcEntry {
-            pid,
-            command: command.trim().to_string(),
-        });
+
+    // Query the same local provider directly. Do not launch a PowerShell
+    // process inside the filesystem-observation window.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| format!("cannot initialize COM for local WMI: {e}"))?;
+        let _com = Com;
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("cannot create local WMI locator: {e}"))?;
+        let services = locator
+            .ConnectServer(
+                &BSTR::from(r"ROOT\CIMV2"),
+                &BSTR::new(),
+                &BSTR::new(),
+                &BSTR::new(),
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
+                &BSTR::new(),
+                None,
+            )
+            .map_err(|e| format!("cannot connect to local WMI: {e}"))?;
+        CoSetProxyBlanket(
+            &services,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+        .map_err(|e| format!("cannot authenticate local WMI query: {e}"))?;
+        let enumerator = services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT ProcessId, CommandLine FROM Win32_Process"),
+                WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY,
+                None,
+            )
+            .map_err(|e| format!("cannot query local Win32_Process: {e}"))?;
+        let mut entries = Vec::new();
+        let started = Instant::now();
+        loop {
+            if started.elapsed() >= Duration::from_secs(10) {
+                return Err("local Win32_Process enumeration timed out".into());
+            }
+            let mut batch: [Option<IWbemClassObject>; 32] = std::array::from_fn(|_| None);
+            let mut returned = 0;
+            let status = enumerator.Next(1000, &mut batch, &mut returned);
+            status
+                .ok()
+                .map_err(|e| format!("cannot read local Win32_Process rows: {e}"))?;
+            for row in batch.into_iter().take(returned as usize) {
+                let row = row.ok_or("local WMI returned an empty process row")?;
+                let mut pid = VARIANT::default();
+                row.Get(w!("ProcessId"), 0, &mut pid, None, None)
+                    .map_err(|e| format!("cannot read local WMI process ID: {e}"))?;
+                let pid = u32::try_from(&pid)
+                    .map_err(|e| format!("invalid local WMI process ID: {e}"))?;
+                let mut command = VARIANT::default();
+                row.Get(w!("CommandLine"), 0, &mut command, None, None)
+                    .map_err(|e| format!("cannot read local WMI command field: {e}"))?;
+                // Protected/vanished processes can return a null command line,
+                // as they did through Get-CimInstance. No raw command lines
+                // are returned from the observer's self-check.
+                let command = BSTR::try_from(&command)
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
+                entries.push(ProcEntry { pid, command });
+            }
+            match status {
+                s if s == HRESULT(WBEM_S_FALSE.0) => break,
+                s if s == HRESULT(WBEM_S_TIMEDOUT.0) => continue,
+                HRESULT(0) => {
+                    if returned == 0 {
+                        return Err("local WMI returned no rows without an end marker".into());
+                    }
+                }
+                _ => return Err(format!("unexpected local WMI enumeration status: {status}")),
+            }
+        }
+        if entries.is_empty() {
+            return Err("local WMI returned an empty process snapshot".into());
+        }
+        Ok(entries)
     }
-    Ok(entries)
+}
+
+#[cfg(windows)]
+#[test]
+fn process_observer_reports_current_pid_and_command_line() {
+    let entries = process_list().expect("query local Win32_Process without PowerShell");
+    let current = entries
+        .iter()
+        .find(|entry| entry.pid == std::process::id())
+        .expect("snapshot must contain the caller");
+    let this = env::current_exe().unwrap();
+    let expected = this.file_name().unwrap().to_string_lossy().to_lowercase();
+    assert!(current.command.to_lowercase().contains(&expected));
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -802,18 +972,24 @@ fn adversarial_probe_gauntlet() {
         .filter(|value| !value.is_empty())
         .collect();
 
+    let mut host_before = match host_snapshot(&excludes) {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("cannot snapshot host directories: {error}"),
+    };
     let baseline_processes = match process_list() {
         Ok(processes) => processes,
         Err(error) => panic!("cannot snapshot baseline processes: {error}"),
     };
     let baseline_proxy = proxy_pids(&baseline_processes);
-    let mut host_before = match host_snapshot(&excludes) {
-        Ok(snapshot) => snapshot,
-        Err(error) => panic!("cannot snapshot host directories: {error}"),
-    };
-
     let mut rows: Vec<SummaryRow> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    checkpoint_host_writes(
+        "process observer baseline",
+        &mut host_before,
+        &excludes,
+        &mut failures,
+    );
+
     for spec in APPS {
         let os = os.to_string();
         let version = env::var(spec.env_version).unwrap_or_else(|_| "unknown".into());
@@ -886,6 +1062,12 @@ fn adversarial_probe_gauntlet() {
             ])
             .env("SEPARATELY_RECIPES_DIR", &recipes_dir)
             .env("SEPARATELY_GAUNTLET_API_KEY", &secret);
+        checkpoint_host_writes(
+            &format!("before {} on {os} (between probes)", spec.name),
+            &mut host_before,
+            &excludes,
+            &mut failures,
+        );
         let started = Instant::now();
         let output = match command.output() {
             Ok(output) => output,
@@ -907,30 +1089,12 @@ fn adversarial_probe_gauntlet() {
         };
         let duration = started.elapsed().as_secs_f64();
 
-        let host_after = match host_snapshot(&excludes) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                failures.push(format!(
-                    "{} on {os}: cannot snapshot host after probe: {error}",
-                    spec.name
-                ));
-                host_before.clone()
-            }
-        };
-        let host_diffs = snapshot_diff(&host_before, &host_after);
-        if !host_diffs.is_empty() {
-            failures.push(format!(
-                "{} on {os}: host HOME/APPDATA/USERPROFILE changed: {}",
-                spec.name,
-                host_diffs
-                    .iter()
-                    .take(12)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
-            host_before = host_after;
-        }
+        checkpoint_host_writes(
+            &format!("{} on {os} (running probe)", spec.name),
+            &mut host_before,
+            &excludes,
+            &mut failures,
+        );
 
         let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -966,6 +1130,13 @@ fn adversarial_probe_gauntlet() {
             Ok(_) => {}
             Err(error) => app_failures.push(format!("cannot verify process teardown: {error}")),
         }
+
+        checkpoint_host_writes(
+            &format!("{} on {os} (process observation and cleanup)", spec.name),
+            &mut host_before,
+            &excludes,
+            &mut failures,
+        );
 
         let events = match validate_progress(&stderr_text, code) {
             Ok(events) => events,
