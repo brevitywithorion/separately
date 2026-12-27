@@ -63,6 +63,7 @@ fn expected_pass(id: &str) -> bool {
     }
     (id == "telegram" && cfg!(any(target_os = "linux", windows)))
         || (id == "keepassxc" && cfg!(target_os = "linux"))
+        || (id == "libreoffice" && cfg!(windows))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1268,6 +1269,13 @@ fn adversarial_probe_gauntlet() {
             {
                 app_failures.push("Telegram did not verify a native per-profile workdir".into());
             }
+            if spec.id == "libreoffice"
+                && cfg!(windows)
+                && detail != "libreoffice_profile_url_plus_env"
+            {
+                app_failures
+                    .push("LibreOffice did not verify the native profile URL strategy".into());
+            }
             if let Some(report) = report.as_ref() {
                 let leaks = json_string_array(report, "leaked_paths");
                 if !leaks.is_empty() {
@@ -1308,6 +1316,16 @@ fn adversarial_probe_gauntlet() {
                                     "emitted recipe tier is {:?}, expected untested",
                                     recipe.verification.tier
                                 ));
+                            }
+                            if spec.id == "libreoffice"
+                                && cfg!(windows)
+                                && recipe.env.get("USERPROFILE").map(String::as_str)
+                                    != Some("{profile_dir}")
+                            {
+                                app_failures.push(
+                                    "LibreOffice recipe did not retain the private Windows home"
+                                        .into(),
+                                );
                             }
                             if !recipe.shareable_paths.is_empty() {
                                 app_failures

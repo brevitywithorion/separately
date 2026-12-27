@@ -1210,16 +1210,29 @@ fn build_candidates(
             });
         }
         Framework::LibreOffice => {
+            let mut env = os_env_map();
+            let mut caveats = vec![
+                "LibreOffice uses a dedicated file URL for its user profile; requires --verify"
+                    .into(),
+            ];
+            if target_os == "windows" {
+                // LibreOffice 26.8 asks the Windows shell to create its default
+                // Documents folder even with UserInstallation supplied (tdf#174139).
+                // Keep the process-local home in the existing owned profile. This
+                // is not a registry redirect and cannot override every configured
+                // Known Folder; the verify gate still catches writes elsewhere.
+                env.insert("USERPROFILE".into(), "{profile_dir}".into());
+                caveats.push(
+                    "Windows default Documents use a private process home; redirected Known Folders still require verification".into(),
+                );
+            }
             out.push(CandidateStrategy {
                 tier: 2,
                 name: "libreoffice_profile_url_plus_env".into(),
                 args: vec![crate::profile_template::LIBREOFFICE_PROFILE_ARG.into()],
-                env: os_env_map(),
+                env,
                 window_stamp: false,
-                caveats: vec![
-                    "LibreOffice uses a dedicated file URL for its user profile; requires --verify"
-                        .into(),
-                ],
+                caveats,
             });
         }
         Framework::Qt | Framework::Gtk | Framework::Unknown => {
@@ -1517,8 +1530,36 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
 }
 
 #[cfg(test)]
-mod gecko_candidate_tests {
+mod candidate_tests {
     use super::*;
+
+    #[test]
+    fn only_windows_libreoffice_pins_documents_to_the_managed_profile() {
+        let flags = BTreeSet::new();
+        for os in ["windows", "linux", "macos"] {
+            let candidates = build_candidates(Framework::LibreOffice, &flags, os);
+            assert_eq!(candidates.len(), 1);
+            let candidate = &candidates[0];
+            assert_eq!(
+                candidate.args,
+                [crate::profile_template::LIBREOFFICE_PROFILE_ARG]
+            );
+            assert_eq!(
+                candidate.env.get("USERPROFILE").map(String::as_str),
+                (os == "windows").then_some("{profile_dir}"),
+                "{os} must not use the account's Documents directory for this recipe"
+            );
+            for framework in [
+                Framework::Gecko,
+                Framework::TelegramDesktop,
+                Framework::Electron,
+            ] {
+                assert!(build_candidates(framework, &flags, os)
+                    .iter()
+                    .all(|candidate| !candidate.env.contains_key("USERPROFILE")));
+            }
+        }
+    }
 
     #[test]
     fn only_profile_bound_windows_gecko_candidates_keep_native_launcher_alive() {

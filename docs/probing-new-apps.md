@@ -111,6 +111,11 @@ bootstrap file. Its candidate uses
 [`-env:UserInstallation`](https://help.libreoffice.org/latest/en-US/text/shared/guide/start_parameters.html)
 with `{profile_dir_uri}`, the local profile converted to a percent-escaped
 file URL. This avoids falling back to LibreOffice's shared preferences folder.
+On Windows, LibreOffice also initializes its default Documents folder during
+startup ([tdf#174139](https://bugs.documentfoundation.org/show_bug.cgi?id=174139)).
+The candidate gives only that process a profile-owned `USERPROFILE`. It does not
+rewrite Windows Known Folder settings or act as an OS sandbox. A successful
+probe on a default Windows account does not certify a custom Documents redirect.
 Portable/unknown launchers are not inferred from the filename alone, and no
 recipe is marked verified from the fingerprint. Keep `--verify` enabled and
 check the host-write report on the platform where you will use it.
