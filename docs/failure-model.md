@@ -54,6 +54,10 @@ impl Failure {
 
 **Fail closed, never corrupt.**
 
+- **Validate launch options before starting the app.** `plan` and `run`
+  reject unknown or repeated options and missing `--binary-path` values
+  with `12 INVALID_INPUT`. A misspelled `--sandbox` cannot fall back to a
+  regular launch. `run --json` requires `--dry-run`.
 - **No silent degradation of isolation.** If a recipe requires `bwrap` and `bwrap` fails — for example Ubuntu's AppArmor restricting unprivileged user namespaces — abort with `11`. Launching the bare app would open the primary account and leak its session.
 - **Transactional `add` and `remove`.** Stage profile folders and icons in a temp directory, validate, then commit `profiles.json` through an atomic rename. Any error deletes the staged tree, so no half-broken shortcut or zombie entry survives.
 - **Retained data must not be overwritten.** After non-purge removal,

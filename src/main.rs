@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 fn usage() -> ! {
-    eprintln!("separately — run the same desktop app twice with separate profiles\n\nUSAGE:\n  separately list\n  separately list-recipes\n  separately add <app> <profile> [--badge <colour>] [--proxy <url>]\n  separately plan <app> <profile> [--json] [--sandbox] [--binary-path <path>]\n  separately run <app> <profile> [--dry-run] [--json] [--sandbox] [--stamp-windows] [--binary-path <path>]\n  separately link <app> <profile> [--share <paths>] [--source <dir>] [--replace] [--unsafe-allow-auth]\n  separately unlink <app> <profile> [--share <paths>] [--copy]\n  separately diff <app> <profile> [--json]\n  separately probe <path> [--json]\n  separately probe <path> --verify [--timeout <secs>] [--keep-workdir] [--try-strategies] [--write [path]] [--id <slug>] [--report <path>] [--progress-json]\n  separately ack-oauth <app> <profile>\n  separately remove <app> <profile> [--purge]\n  separately wrapper-refresh <app> <profile> (Linux/macOS)\n  separately doctor [--probe-env]\n  separately docs-gen [--out <dir>] [--check]\n  separately tray\n  separately --version");
+    eprintln!("separately — run the same desktop app twice with separate profiles\n\nUSAGE:\n  separately list\n  separately list-recipes\n  separately add <app> <profile> [--badge <colour>] [--proxy <url>]\n  separately plan <app> <profile> [--json] [--sandbox] [--binary-path <path>]\n  separately run <app> <profile> [--dry-run [--json]] [--sandbox] [--stamp-windows] [--binary-path <path>]\n  separately link <app> <profile> [--share <paths>] [--source <dir>] [--replace] [--unsafe-allow-auth]\n  separately unlink <app> <profile> [--share <paths>] [--copy]\n  separately diff <app> <profile> [--json]\n  separately probe <path> [--json]\n  separately probe <path> --verify [--timeout <secs>] [--keep-workdir] [--try-strategies] [--write [path]] [--id <slug>] [--report <path>] [--progress-json]\n  separately ack-oauth <app> <profile>\n  separately remove <app> <profile> [--purge]\n  separately wrapper-refresh <app> <profile> (Linux/macOS)\n  separately doctor [--probe-env]\n  separately docs-gen [--out <dir>] [--check]\n  separately tray\n  separately --version");
     exit(2)
 }
 
@@ -62,15 +62,93 @@ fn done(r: Result<(), Failure>) {
     }
 }
 
+#[derive(Default)]
+struct LaunchCliOptions {
+    run: RunOptions,
+    dry_run: bool,
+    json: bool,
+}
+
+fn parse_launch_options(
+    args: &[String],
+    is_plan: bool,
+    app: &str,
+    profile: &str,
+) -> Result<LaunchCliOptions, Failure> {
+    let invalid = |message| Failure::InvalidInput {
+        field: "launch options".into(),
+        line: 0,
+        message,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = args.iter();
+    let mut options = LaunchCliOptions::default();
+    while let Some(arg) = cursor.next() {
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if !name.starts_with("--") {
+            return Err(invalid("unexpected argument after app and profile".into()));
+        }
+        if !seen.insert(name) {
+            return Err(invalid(format!("duplicate launch option {name:?}")));
+        }
+        // Existing Linux desktop entries carry the same calculated class
+        // the core already adds. Keep them working, but never use this
+        // compatibility token to replace the profile's class or forward it.
+        if cfg!(target_os = "linux") && !is_plan && name == "--class" {
+            let expected = format!("separately-{app}-{profile}");
+            if inline == Some(expected.as_str()) {
+                continue;
+            }
+            return Err(invalid("--class must match the selected profile".into()));
+        }
+        if inline.is_some() && name != "--binary-path" {
+            return Err(invalid(format!(
+                "launch option {name:?} does not take a value"
+            )));
+        }
+        match name {
+            "--binary-path" => {
+                let path = inline.or_else(|| {
+                    cursor
+                        .next()
+                        .map(String::as_str)
+                        .filter(|next| !next.starts_with("--"))
+                });
+                options.run.binary_path = Some(PathBuf::from(
+                    path.filter(|path| !path.is_empty()).ok_or_else(|| {
+                        invalid("--binary-path requires a non-empty executable path".into())
+                    })?,
+                ));
+            }
+            "--sandbox" => options.run.sandbox = true,
+            "--dry-run" => options.dry_run = true,
+            "--json" => options.json = true,
+            "--stamp-windows" if !is_plan => options.run.stamp_windows = true,
+            "--ack-oauth" if !is_plan => options.run.ack_oauth = true,
+            "--no-oauth-warn" if !is_plan => options.run.no_oauth_warn = true,
+            _ => return Err(invalid(format!("unknown launch option {name:?}"))),
+        }
+    }
+    if !is_plan && options.json && !options.dry_run {
+        return Err(invalid(
+            "--json is only available with --dry-run; use plan --json to preview".into(),
+        ));
+    }
+    Ok(options)
+}
+
 fn print_plan(
     base: &Path,
     recipe: &Recipe,
     profile: &str,
-    args: &[String],
-    binary_path: Option<&Path>,
+    options: &LaunchCliOptions,
 ) -> Result<(), Failure> {
-    let sandbox = flag(args, "--sandbox");
-    if flag(args, "--json") {
+    let sandbox = options.run.sandbox;
+    let binary_path = options.run.binary_path.as_deref();
+    if options.json {
         print!(
             "{}",
             plan_json(recipe, base, profile, sandbox, binary_path)?
@@ -199,18 +277,10 @@ fn main() {
         )
         .map(|d| format!("created {} (launcher + icon in {})", args[2], d.display()))),
         Some("plan") if args.len() >= 3 => {
-            let recipe = match find_recipe(&args[1]) {
-                Ok(r) => r,
-                Err(f) => fail(f),
-            };
-            let binary_path = value(&args, "--binary-path").map(PathBuf::from);
-            done(print_plan(
-                &base,
-                &recipe,
-                &args[2],
-                &args,
-                binary_path.as_deref(),
-            ));
+            let options = parse_launch_options(&args[3..], true, &args[1], &args[2])
+                .unwrap_or_else(|f| fail(f));
+            let recipe = find_recipe(&args[1]).unwrap_or_else(|f| fail(f));
+            done(print_plan(&base, &recipe, &args[2], &options));
         }
         Some("remove") if args.len() >= 3 => {
             run(
@@ -481,35 +551,20 @@ fn main() {
             run(ack_oauth(&base, &args[1], &args[2]).map(|_| "oauth acknowledged".into()));
         }
         Some("run") if args.len() >= 3 => {
-            let binary_path = value(&args, "--binary-path").map(PathBuf::from);
-            if flag(&args, "--dry-run") {
-                let recipe = match find_recipe(&args[1]) {
-                    Ok(r) => r,
-                    Err(f) => fail(f),
-                };
+            let options = parse_launch_options(&args[3..], false, &args[1], &args[2])
+                .unwrap_or_else(|f| fail(f));
+            if options.dry_run {
+                let recipe = find_recipe(&args[1]).unwrap_or_else(|f| fail(f));
                 #[cfg(not(target_os = "windows"))]
-                if flag(&args, "--stamp-windows") {
+                if options.run.stamp_windows {
                     fail(Failure::EnvUnsupported {
                         missing: "--stamp-windows needs the Windows shell APIs".into(),
                         fix: "run without --stamp-windows on Linux and macOS".into(),
                     });
                 }
-                done(print_plan(
-                    &base,
-                    &recipe,
-                    &args[2],
-                    &args,
-                    binary_path.as_deref(),
-                ));
+                done(print_plan(&base, &recipe, &args[2], &options));
             } else {
-                let opts = RunOptions {
-                    sandbox: flag(&args, "--sandbox"),
-                    stamp_windows: flag(&args, "--stamp-windows"),
-                    binary_path,
-                    ack_oauth: flag(&args, "--ack-oauth"),
-                    no_oauth_warn: flag(&args, "--no-oauth-warn"),
-                };
-                match launch_profile(&base, &args[1], &args[2], &opts, &mut |line| {
+                match launch_profile(&base, &args[1], &args[2], &options.run, &mut |line| {
                     eprintln!("{line}")
                 }) {
                     Ok(code) => exit(code),

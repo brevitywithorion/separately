@@ -259,6 +259,145 @@ fn profile_reopens_after_a_stale_non_executable_installation() {
 }
 
 #[test]
+fn malformed_launch_options_never_start_an_app_or_fall_back_to_its_default() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lab = tmp("launch-invalid-options");
+    let store = lab.join("store");
+    let recipes = lab.join("recipes");
+    fs::create_dir(&recipes).unwrap();
+    let target = lab.join("requested-app");
+    let receipt = lab.join("actual-launch");
+    fs::write(
+        &target,
+        "#!/bin/sh\nprintf 'launched\\n' >> \"$LAUNCH_RECEIPT\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        recipes.join("launch-fixture.yaml"),
+        format!(
+            "schema: 1\nid: launch-fixture\nname: Launch Fixture\nstatus: untested\noauth_mode: none\n\
+             detect:\n  linux: [{}]\nexecutables:\n  linux: [{}]\n\
+             verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
+            target.display(),
+            target.display(),
+        ),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_RECIPES_DIR", &recipes)
+            .env("XDG_DATA_HOME", lab.join("menu"))
+            .env("LAUNCH_RECEIPT", &receipt)
+            .output()
+            .unwrap()
+    };
+    let add = invoke(&["add", "launch-fixture", "work"]);
+    assert!(add.status.success(), "{add:?}");
+    let catalog = fs::read(store.join("profiles.json")).unwrap();
+    let path = target.to_str().unwrap();
+    for (args, option) in [
+        (
+            vec![
+                "run",
+                "launch-fixture",
+                "work",
+                "--sandox",
+                "--binary-path",
+                path,
+            ],
+            "--sandox",
+        ),
+        (
+            vec!["run", "launch-fixture", "work", "--binary-path"],
+            "--binary-path",
+        ),
+        (
+            vec![
+                "run",
+                "launch-fixture",
+                "work",
+                "--binary-path",
+                "--dry-run",
+            ],
+            "--binary-path",
+        ),
+        (
+            vec!["run", "launch-fixture", "work", "--binary-path", ""],
+            "--binary-path",
+        ),
+        (
+            vec![
+                "run",
+                "launch-fixture",
+                "work",
+                "--binary-path",
+                path,
+                "--binary-path",
+                path,
+            ],
+            "--binary-path",
+        ),
+        (vec!["run", "launch-fixture", "work", "--json"], "--json"),
+        (
+            vec!["run", "launch-fixture", "work", "--sandbox=false"],
+            "--sandbox",
+        ),
+        (
+            vec![
+                "run",
+                "launch-fixture",
+                "work",
+                "--class=separately-other-profile",
+            ],
+            "--class",
+        ),
+        (
+            vec!["plan", "launch-fixture", "work", "--sandox"],
+            "--sandox",
+        ),
+    ] {
+        let result = invoke(&args);
+        assert_eq!(result.status.code(), Some(12), "{args:?}: {result:?}");
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains("INVALID_INPUT") && error.contains(option),
+            "{error}"
+        );
+        assert!(
+            !receipt.exists(),
+            "invalid options started an app: {args:?}"
+        );
+        assert_eq!(fs::read(store.join("profiles.json")).unwrap(), catalog);
+        assert!(locked_pids(&store, "launch-fixture", "work").is_empty());
+    }
+
+    let preview = invoke(&[
+        "run",
+        "launch-fixture",
+        "work",
+        "--binary-path",
+        path,
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(preview.status.success(), "{preview:?}");
+    let inline = format!("--binary-path={path}");
+    let planned = invoke(&["plan", "launch-fixture", "work", &inline, "--json"]);
+    assert!(planned.status.success(), "{planned:?}");
+    assert_eq!(planned.stdout, preview.stdout);
+    assert!(String::from_utf8(preview.stdout).unwrap().contains(path));
+    assert!(!receipt.exists());
+    let opened = invoke(&["run", "launch-fixture", "work", "--binary-path", path]);
+    assert!(opened.status.success(), "{opened:?}");
+    assert_eq!(fs::read(&receipt).unwrap(), b"launched\n");
+    fs::remove_dir_all(lab).unwrap();
+}
+
+#[test]
 fn checked_profile_proxy_wins_in_actual_launch_and_sandbox_plan() {
     use std::os::unix::fs::PermissionsExt;
 
