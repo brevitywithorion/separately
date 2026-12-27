@@ -45,7 +45,8 @@ menu bar on macOS, StatusNotifierItem on Linux) listing every profile with its
 disk usage and live state, with Launch, Purge and quick-create actions. It calls
 the same recipes and core launch, create and purge functions as the CLI. If a
 local recipe goes missing, the tray keeps the profile listed but disables its
-actions until the recipe is restored. Linux needs a
+actions until the recipe is restored. If a tray action fails, the next menu
+view shows the failure instead of silently treating it as success. Linux needs a
 StatusNotifierWatcher host (KDE Plasma, XFCE, or a GNOME AppIndicator extension).
 
 Profiles live under the OS data dir (`$XDG_DATA_HOME/separately`, `%APPDATA%\separately`, `~/Library/Application Support/separately`; override with `SEPARATELY_HOME`). A recipe can set `TMPDIR`, `TEMP`, or `TMP` to a subdirectory of `{profile_dir}`. Separately creates that private directory on launch if needed; dry runs leave it untouched, and literal external paths are not created.

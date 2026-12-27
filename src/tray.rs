@@ -4,7 +4,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// One action the tray can take. Every action maps to the same core function
 /// the CLI uses, never to a second launch or store implementation.
@@ -159,7 +160,15 @@ pub fn execute_tray_action_with(
 ) -> Result<(), Failure> {
     match action {
         TrayAction::Launch { app, profile } => {
-            launch_profile(base, app, profile, opts, notify).map(|_| ())
+            let status = launch_profile(base, app, profile, opts, notify)?;
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(Failure::EnvUnsupported {
+                    missing: format!("{app}/{profile} exited with status {status}"),
+                    fix: "run this profile from a terminal to see the app's output".into(),
+                })
+            }
         }
         TrayAction::Purge { app, profile } => remove_profile(base, app, profile, true),
         TrayAction::Create { app, profile } => {
@@ -172,6 +181,96 @@ pub fn execute_tray_action_with(
 pub fn execute_tray_action(base: &Path, action: &TrayAction) -> Result<(), Failure> {
     let mut no_warning = |_line: &str| {};
     execute_tray_action_with(base, action, &RunOptions::default(), &mut no_warning)
+}
+
+/// Session-local feedback shared by the native menu and its background workers.
+#[derive(Clone, Default)]
+pub(crate) struct TrayFeedback {
+    state: Arc<Mutex<FeedbackState>>,
+}
+
+#[derive(Default)]
+struct FeedbackState {
+    latest: Option<Arc<()>>,
+    error: Option<String>,
+}
+
+impl TrayFeedback {
+    fn lock(&self) -> MutexGuard<'_, FeedbackState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(crate) fn begin(&self) -> Arc<()> {
+        let ticket = Arc::new(());
+        let mut state = self.lock();
+        state.latest = Some(ticket.clone());
+        state.error = None;
+        ticket
+    }
+
+    pub(crate) fn complete(
+        &self,
+        ticket: &Arc<()>,
+        action: &TrayAction,
+        result: Result<(), Failure>,
+    ) {
+        let mut state = self.lock();
+        if !state
+            .latest
+            .as_ref()
+            .is_some_and(|latest| Arc::ptr_eq(latest, ticket))
+        {
+            return;
+        }
+        state.error = result.err().map(|failure| {
+            let (verb, app, profile) = match action {
+                TrayAction::Launch { app, profile } => ("Launch", app, profile),
+                TrayAction::Purge { app, profile } => ("Purge", app, profile),
+                TrayAction::Create { app, profile } => ("Create", app, profile),
+            };
+            let detail = failure.to_string();
+            let detail = detail
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect::<String>();
+            let mut chars = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Some((offset, _)) = chars.char_indices().nth(105) {
+                chars.truncate(offset);
+                chars.push('…');
+            }
+            format!("{verb} {app}/{profile} failed: {chars}")
+        });
+    }
+
+    pub(crate) fn menu(&self, base: &Path) -> Result<TrayMenu, Failure> {
+        let mut menu = tray_menu(base)?;
+        if let Some(error) = self.lock().error.clone() {
+            menu.items.insert(1, TrayMenuItem::Header(error));
+        }
+        Ok(menu)
+    }
+
+    pub(crate) fn dispatch(&self, base: PathBuf, action: TrayAction) {
+        let ticket = self.begin();
+        let worker_ticket = ticket.clone();
+        let worker_action = action.clone();
+        let feedback = self.clone();
+        // Assign tickets before spawning so an older worker cannot overwrite
+        // the result for a newer click when its app exits later.
+        if let Err(err) = std::thread::Builder::new().spawn(move || {
+            let result = execute_tray_action(&base, &worker_action);
+            feedback.complete(&worker_ticket, &worker_action, result);
+        }) {
+            self.complete(
+                &ticket,
+                &action,
+                Err(Failure::EnvUnsupported {
+                    missing: format!("could not start the tray action: {err}"),
+                    fix: "close other unused applications and try again".into(),
+                }),
+            );
+        }
+    }
 }
 
 /// Starts the native tray on the current OS. It blocks until Quit is chosen

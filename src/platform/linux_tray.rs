@@ -1,5 +1,7 @@
 use crate::badge::badge_rgba;
-use crate::tray::{execute_tray_action, tray_menu, TrayAction, TrayMenu, TrayMenuItem};
+#[cfg(test)]
+use crate::tray::execute_tray_action;
+use crate::tray::{TrayAction, TrayFeedback, TrayMenu, TrayMenuItem};
 use crate::{Failure, DEFAULT_BADGE};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -765,6 +767,7 @@ fn same_dispatch(left: &TrayMenu, right: &TrayMenu) -> bool {
 
 struct TrayState {
     base: PathBuf,
+    feedback: TrayFeedback,
     menu: Option<TrayMenu>,
     revision: u32,
     next_entry_id: i32,
@@ -776,6 +779,7 @@ impl TrayState {
     fn new(base: &Path) -> Self {
         Self {
             base: base.to_path_buf(),
+            feedback: TrayFeedback::default(),
             menu: None,
             revision: 0,
             next_entry_id: 1,
@@ -785,7 +789,7 @@ impl TrayState {
     }
 
     fn rebuild(&mut self) -> Result<Option<u32>, Failure> {
-        let next = match tray_menu(&self.base) {
+        let next = match self.feedback.menu(&self.base) {
             Ok(menu) => menu,
             Err(failure) => TrayMenu {
                 items: vec![TrayMenuItem::Header(format!("Separately: {failure}"))],
@@ -1637,7 +1641,6 @@ pub fn run(base: &Path) -> Result<(), Failure> {
             }
         }
     });
-    let (action_tx, action_rx) = mpsc::channel::<Result<(), String>>();
     let mut running = true;
     while running {
         match message_rx.recv_timeout(Duration::from_millis(500)) {
@@ -1654,22 +1657,13 @@ pub fn run(base: &Path) -> Result<(), Failure> {
                     Outcome::None => {}
                     Outcome::Quit => running = false,
                     Outcome::Execute(action) => {
-                        let action_base = state.base.clone();
-                        let action_tx = action_tx.clone();
-                        thread::spawn(move || {
-                            let result = execute_tray_action(&action_base, &action)
-                                .map_err(|failure| failure.to_string());
-                            let _ = action_tx.send(result);
-                        });
+                        state.feedback.dispatch(state.base.clone(), action);
                     }
                 }
             }
             Ok(Err(_)) => break,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
-        }
-        while let Ok(result) = action_rx.try_recv() {
-            let _ = result;
         }
         if let Some(revision) = state.rebuild()? {
             let mut body = Encoder::new();
@@ -1694,6 +1688,43 @@ pub fn run(base: &Path) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_tray_error_updates_menu_without_reviving_older_workers() {
+        let mut state = empty_state("feedback");
+        let action = TrayAction::Launch {
+            app: "cursor".into(),
+            profile: "work".into(),
+        };
+        let older = state.feedback.begin();
+        let newer = state.feedback.begin();
+        let failed = || {
+            Err(Failure::EnvUnsupported {
+                missing: "the app exited with status 7".into(),
+                fix: "try from terminal".into(),
+            })
+        };
+        state.feedback.complete(&older, &action, failed());
+        assert_eq!(state.rebuild().unwrap(), None);
+        state.feedback.complete(&newer, &action, failed());
+        assert!(state.rebuild().unwrap().is_some());
+        assert!(state.menu.as_ref().unwrap().items.iter().any(|item| matches!(
+            item, TrayMenuItem::Header(text) if text == "Launch cursor/work failed: the app exited with status 7"
+        )));
+        let newest = state.feedback.begin();
+        state.feedback.complete(&newest, &action, Ok(()));
+        state.feedback.complete(&newer, &action, failed());
+        assert!(state.rebuild().unwrap().is_some());
+        assert!(!state
+            .menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| matches!(
+                item, TrayMenuItem::Header(text) if text.contains("exited with status")
+            )));
+    }
 
     #[test]
     fn string_and_variant_roundtrip() {

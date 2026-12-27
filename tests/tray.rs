@@ -185,3 +185,29 @@ fn profile_disk_usage_does_not_follow_directory_links() {
     std::os::unix::fs::symlink(&outside, data.join("extensions")).unwrap();
     assert_eq!(disk_usage(&data), 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tray_launch_reports_a_vendor_nonzero_exit_instead_of_success() {
+    let base = tmp("exited-app");
+    add_profile(&base, "cursor", "work", None, None).unwrap();
+    let action = TrayAction::Launch {
+        app: "cursor".into(),
+        profile: "work".into(),
+    };
+    let opts = RunOptions {
+        binary_path: Some(PathBuf::from("/usr/bin/false")),
+        no_oauth_warn: true,
+        ..RunOptions::default()
+    };
+    let failure = execute_tray_action_with(&base, &action, &opts, &mut |_| {})
+        .expect_err("an unsuccessful vendor exit must not appear as successful tray launch");
+    assert!(failure.to_string().contains("exited with status 1"));
+    let success = RunOptions {
+        binary_path: Some(PathBuf::from("/usr/bin/true")),
+        ..opts
+    };
+    execute_tray_action_with(&base, &action, &success, &mut |_| {}).unwrap();
+    assert!(profile_dir(&base, "cursor", "work").join("data").is_dir());
+    fs::remove_dir_all(base).unwrap();
+}
