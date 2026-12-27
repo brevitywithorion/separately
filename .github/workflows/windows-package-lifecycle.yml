@@ -1,0 +1,78 @@
+name: Windows package lifecycle
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.*'
+      - 'src/**'
+      - 'recipes/**'
+      - 'fixtures/canary-app/**'
+      - 'packaging/**'
+      - 'README.md'
+      - 'LICENSE'
+      - '.github/workflows/windows-package-lifecycle.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-lifecycle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-scoop:
+    name: Windows v0.3.1 Scoop package lifecycle
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      PACKAGE_VERSION: '0.3.1'
+      SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      PACKAGE_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ScoopInstaller/Scoop
+          ref: e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f # v0.6.0
+          path: .rehearsal/scoop
+          persist-credentials: false
+
+      - name: Build and checksum the unpublished release ZIP
+        shell: pwsh
+        run: |
+          ./packaging/stamp-rehearsal-version.ps1 -Version $env:PACKAGE_VERSION -SourceCommit $env:SOURCE_COMMIT
+          rustup show active-toolchain
+          rustup target add $env:PACKAGE_TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Windows MSVC target setup failed' }
+          cargo build --locked --release --target $env:PACKAGE_TARGET --bin separately
+          if ($LASTEXITCODE -ne 0) { throw 'Separately release build failed' }
+          cargo build --locked --release --target $env:PACKAGE_TARGET -p canary-app --bin canary-app
+          if ($LASTEXITCODE -ne 0) { throw 'Canary release build failed' }
+          $zip = ./packaging/package-windows-x64.ps1 -Version $env:PACKAGE_VERSION -Binary "target/$env:PACKAGE_TARGET/release/separately.exe" -OutputDirectory dist
+          $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($zip.Name)" | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding ascii
+      - name: Render the same release manifest for the loopback ZIP
+        shell: bash
+        run: |
+          # Only the Windows manifest is consumed in this one-platform rehearsal.
+          bash packaging/render.sh "$PACKAGE_VERSION" dist/SHA256SUMS.txt dist/manifests http://127.0.0.1:8123
+      - name: Install, reopen both profiles with native shortcuts, and uninstall
+        shell: pwsh
+        run: |
+          ./packaging/verify-windows-scoop-lifecycle.ps1 -Version $env:PACKAGE_VERSION -SourceCommit $env:SOURCE_COMMIT -ScoopRoot .rehearsal/scoop -Canary "target/$env:PACKAGE_TARGET/release/canary-app.exe" -Archive "dist/separately-v$env:PACKAGE_VERSION-$env:PACKAGE_TARGET.zip" -Manifest dist/manifests/scoop/separately.json -Receipt dist/windows-package-lifecycle.json
+      - name: Preserve the exact rehearsal ZIP, checksum and receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-v0.3.1-package-lifecycle
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/manifests/scoop/separately.json
+            dist/windows-package-lifecycle.json
+          if-no-files-found: warn
+          retention-days: 14

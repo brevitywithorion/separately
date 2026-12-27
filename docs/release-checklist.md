@@ -78,6 +78,20 @@ Also confirm on Windows:
 - `separately run <app> work --stamp-windows` with `canary-app` exits cleanly
   and `remove --purge` removes the profile dir, shortcut and registry key.
 
+### Unpublished Windows package lifecycle in CI
+
+The Windows package lifecycle workflow builds a v0.3.1 ZIP from the exact
+pull-request head, using the same packaging script as the release job. It
+uses the rendered Scoop manifest and a runner-local HTTP server, verifies
+the installed executable against the ZIP, launches two canary profiles and
+reopens both native shortcuts, then verifies Scoop uninstall removes the
+binary and shims but preserves the catalog and both profiles' bytes.
+
+The run uploads the unpublished ZIP, checksum and stage receipt. It tests
+the Scoop user-scope installation only, not WinGet, SmartScreen, real vendor
+logins, physical taskbars, or a GitHub Release. Require a completed receipt
+with `verified: true` for the exact source SHA before counting it as a pass.
+
 ### Windows release binary and tray
 
 Use the Windows zip downloaded from the release rehearsal in a browser so the
