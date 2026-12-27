@@ -537,6 +537,57 @@ fn sandbox_preview_reports_bwrap_not_the_explicit_app_as_its_program() {
 }
 
 #[test]
+fn sandbox_launch_preserves_an_existing_file_at_the_dbus_socket_path() {
+    if preflight_sandbox().is_err() || which("xdg-dbus-proxy").is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Linux CI must provide sandbox tools"
+        );
+        return;
+    }
+    let lab = tmp("dbus-preserve");
+    let store = lab.join("store");
+    let menu = lab.join("menu");
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("XDG_DATA_HOME", &menu)
+            .env("XDG_RUNTIME_DIR", &lab)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-host-bus", lab.display()),
+            )
+            .output()
+            .unwrap()
+    };
+    let add = invoke(&["add", "cursor", "work"]);
+    assert!(add.status.success(), "{add:?}");
+    let file = store.join("profiles/cursor/work/data/dbus-proxy.sock");
+    fs::write(&file, b"keep these existing profile bytes").unwrap();
+    let run = invoke(&[
+        "run",
+        "cursor",
+        "work",
+        "--binary-path",
+        "/bin/true",
+        "--sandbox",
+    ]);
+    assert_eq!(
+        fs::read(&file).ok().as_deref(),
+        Some(b"keep these existing profile bytes".as_slice()),
+        "starting a sandbox must not remove existing profile data"
+    );
+    assert_eq!(run.status.code(), Some(11), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("already exists"),
+        "{run:?}"
+    );
+    assert!(locked_pids(&store, "cursor", "work").is_empty());
+    fs::remove_dir_all(lab).unwrap();
+}
+
+#[test]
 fn sandbox_hides_real_paths_and_shows_the_profile() {
     if preflight_sandbox().is_err() {
         return;

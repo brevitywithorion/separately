@@ -1,7 +1,7 @@
 use crate::{owned_desktop_entry, Failure, Recipe};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -543,9 +543,32 @@ pub fn preflight() -> Result<(), Failure> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProxySocketIdentity(u64, u64, i64, i64);
+
+fn socket_identity(path: &Path) -> Option<ProxySocketIdentity> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_socket() {
+        return None;
+    }
+    Some(ProxySocketIdentity(
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
+}
+
+fn remove_owned_proxy_socket(path: &Path, owned: Option<ProxySocketIdentity>) {
+    if owned.is_some() && socket_identity(path) == owned {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub struct DbusProxy {
     child: std::process::Child,
     socket: PathBuf,
+    owned_socket: Option<ProxySocketIdentity>,
 }
 
 impl DbusProxy {
@@ -558,20 +581,39 @@ impl Drop for DbusProxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.socket);
+        remove_owned_proxy_socket(&self.socket, self.owned_socket);
     }
 }
 
 /// Starts a filtered session bus proxy: only the desktop portals and
 /// notifications are reachable from inside the sandbox.
 pub fn start_dbus_proxy(host_addr: &str, socket: &Path) -> Result<DbusProxy, Failure> {
+    // The proxy also unlinks an existing path on startup. Refuse to give it
+    // an occupied filename: it may be an app setting or retained profile data.
+    match fs::symlink_metadata(socket) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(Failure::EnvUnsupported {
+                missing: format!("D-Bus proxy path already exists: {}", socket.display()),
+                fix: "close this profile; inspect and move the existing entry aside only if you own it, then retry".into(),
+            });
+        }
+        Err(error) => {
+            return Err(Failure::EnvUnsupported {
+                missing: format!(
+                    "cannot inspect D-Bus proxy path {}: {error}",
+                    socket.display()
+                ),
+                fix: "check the profile directory permissions and retry".into(),
+            });
+        }
+    }
     let Some(proxy) = find_on_path("xdg-dbus-proxy") else {
         return Err(Failure::EnvUnsupported {
             missing: "xdg-dbus-proxy is required for a filtered session bus".into(),
             fix: "install xdg-dbus-proxy (Debian/Ubuntu: sudo apt install xdg-dbus-proxy)".into(),
         });
     };
-    let _ = fs::remove_file(socket);
     let mut cmd = Command::new(&proxy);
     cmd.arg(host_addr).arg(socket).arg("--filter");
     for name in [
@@ -585,24 +627,39 @@ pub fn start_dbus_proxy(host_addr: &str, socket: &Path) -> Result<DbusProxy, Fai
         missing: format!("could not start xdg-dbus-proxy: {e}"),
         fix: "check that xdg-dbus-proxy is executable".into(),
     })?;
-    let proxy = DbusProxy {
+    let mut proxy = DbusProxy {
         child,
         socket: socket.to_path_buf(),
+        owned_socket: None,
     };
     let deadline = Instant::now() + Duration::from_secs(5);
+    let probe_error = |missing| Failure::EnvUnsupported {
+        missing,
+        fix: "check DBUS_SESSION_BUS_ADDRESS and xdg-dbus-proxy".into(),
+    };
     loop {
-        if UnixStream::connect(socket).is_ok() {
-            break;
+        if let Some(status) = proxy
+            .child
+            .try_wait()
+            .map_err(|error| probe_error(format!("could not check xdg-dbus-proxy: {error}")))?
+        {
+            return Err(probe_error(format!(
+                "xdg-dbus-proxy exited before readiness: {status}"
+            )));
+        }
+        if let Some(identity) = socket_identity(socket) {
+            if UnixStream::connect(socket).is_ok() && socket_identity(socket) == Some(identity) {
+                proxy.owned_socket = Some(identity);
+                return Ok(proxy);
+            }
         }
         if Instant::now() >= deadline {
-            return Err(Failure::EnvUnsupported {
-                missing: "xdg-dbus-proxy did not come up within 5 s".into(),
-                fix: "check DBUS_SESSION_BUS_ADDRESS and xdg-dbus-proxy".into(),
-            });
+            return Err(probe_error(
+                "xdg-dbus-proxy did not come up within 5 s".into(),
+            ));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    Ok(proxy)
 }
 
 pub fn doctor_checks(lines: &mut Vec<String>) -> bool {
@@ -660,4 +717,47 @@ pub fn doctor_checks(lines: &mut Vec<String>) -> bool {
 
 pub fn run_tray(base: &Path) -> Result<(), Failure> {
     super::linux_tray::run(base)
+}
+
+#[cfg(test)]
+mod proxy_socket_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn proxy_start_refuses_any_existing_entry_and_cleanup_preserves_non_sockets() {
+        let root =
+            std::env::temp_dir().join(format!("separately-proxy-entry-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let ordinary = root.join("notes");
+        let dangling = root.join("dangling");
+        let directory = root.join("nested");
+        let unrelated = root.join("not-created");
+        fs::write(&ordinary, b"preserve these bytes").unwrap();
+        symlink(&unrelated, &dangling).unwrap();
+        fs::create_dir(&directory).unwrap();
+
+        for path in [&ordinary, &dangling, &directory] {
+            let result = start_dbus_proxy("unix:path=/unused-separately-test", path);
+            assert!(matches!(
+                result,
+                Err(Failure::EnvUnsupported { missing, .. }) if missing.contains("already exists")
+            ));
+            let metadata = fs::symlink_metadata(path).unwrap();
+            remove_owned_proxy_socket(
+                path,
+                Some(ProxySocketIdentity(
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )),
+            );
+            assert!(fs::symlink_metadata(path).is_ok());
+        }
+        assert_eq!(fs::read(&ordinary).unwrap(), b"preserve these bytes");
+        assert_eq!(fs::read_link(&dangling).unwrap(), unrelated);
+        assert!(directory.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
