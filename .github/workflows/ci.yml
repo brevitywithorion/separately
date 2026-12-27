@@ -20,6 +20,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test package manifest renderer
         run: bash packaging/test-render.sh
+      - name: Test package server command selection and checksum
+        shell: pwsh
+        run: ./packaging/test-loopback-archive-server.ps1
       - name: Test Linux package runtime dependencies
         run: bash packaging/test-linux-x64-depends.sh
       - name: Install Rust

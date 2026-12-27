@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or -not $env:RUNNER_TEMP) {
     throw 'Run this lifecycle only on a disposable GitHub Windows runner'
 }
+. (Join-Path $PSScriptRoot 'loopback-archive-server.ps1')
 $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
 $work = Join-Path $runnerTemp ("separately-package-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -68,22 +69,9 @@ try {
     } finally { $zip.Dispose() }
 
     $result.stage = 'serve-unpublished-archive'
-    $serverInfo = [Diagnostics.ProcessStartInfo]::new()
-    $serverInfo.FileName = (Get-Command python -CommandType Application -ErrorAction Stop).Source
-    $serverInfo.UseShellExecute = $false
-    foreach ($arg in @('-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', (Split-Path -Parent $Archive))) {
-        $serverInfo.ArgumentList.Add($arg)
-    }
-    $server = [Diagnostics.Process]::Start($serverInfo)
-    $ready = $false
-    for ($i = 0; $i -lt 20 -and -not $ready; $i++) {
-        if ($server.HasExited) { throw 'Loopback package server exited early' }
-        try {
-            $head = Invoke-WebRequest -Uri $url -Method Head -TimeoutSec 1
-            $ready = $head.StatusCode -eq 200
-        } catch { Start-Sleep -Milliseconds 200 }
-    }
-    if (-not $ready) { throw 'Unpublished archive was not served on loopback' }
+    $started = Start-RehearsalArchiveServer -Archive $Archive -Port $port -ExpectedSha256 $result.packageSha256 -ProbeDownload (Join-Path $work 'loopback-verified.zip')
+    $server = $started.Process
+    $result.servedArchiveSha256 = $started.ServedArchiveSha256
 
     $result.stage = 'install'
     # Scoop executes in separate PowerShell processes so its exit never ends this test script.
@@ -200,7 +188,7 @@ verification:
     $result.failure = $_.Exception.Message
     throw
 } finally {
-    if ($server -and -not $server.HasExited) { $server.Kill(); $server.WaitForExit() }
+    Stop-RehearsalArchiveServer $server
     $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Receipt -Encoding utf8NoBOM
     if ($env:GITHUB_STEP_SUMMARY) {
         "Scoop Windows package lifecycle: $($result.stage); verified=$($result.verified); SHA-256 $($result.packageSha256)" |
