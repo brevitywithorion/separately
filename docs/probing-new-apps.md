@@ -161,3 +161,15 @@ to Telegram. This is not a Windows host-write guarantee.
 5. Open a pull request with the recipe, readiness/evidence notes, and any
    caveats discovered by the probe. Run `separately docs-gen` so the
    compatibility matrix and app pages stay in sync.
+
+
+### KeePassXC settings
+
+The native KeePassXC strategy requires both `--config` and `--localconfig`,
+with separate paths inside the profile. Overriding `HOME` alone does not
+reliably move Qt's application-support and cache paths on macOS. The strategy
+also gives each profile private temporary paths and, on Linux, a private
+cache path so KeePassXC does not use an existing profile's legacy cache during
+startup. It does not import or move an existing vault. As with other emitted
+recipes, this remains untested until verified; a successful probe does not
+override the host-write checks.

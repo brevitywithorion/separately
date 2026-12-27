@@ -12,6 +12,7 @@ pub enum Framework {
     Gecko,
     LibreOffice,
     TelegramDesktop,
+    KeePassXC,
     Qt,
     Gtk,
     Unknown,
@@ -27,6 +28,7 @@ impl Framework {
             Framework::Gecko => "gecko",
             Framework::LibreOffice => "libreoffice",
             Framework::TelegramDesktop => "telegram_desktop",
+            Framework::KeePassXC => "keepassxc",
             Framework::Qt => "qt",
             Framework::Gtk => "gtk",
             Framework::Unknown => "unknown",
@@ -828,6 +830,21 @@ fn is_telegram_desktop(target: &Target) -> bool {
         && file_contains_any(binary, &[b"-workdir"]).is_some()
 }
 
+fn is_keepassxc(target: &Target) -> bool {
+    let binary = &target.resolved_binary;
+    let Some(name) = binary.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    // Require vendor identity and evidence of the split configuration API
+    // in the actual executable, not just a Qt dependency or filename.
+    ["keepassxc", "keepassxc.exe"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+        && file_contains_any(binary, &[b"org.keepassxc.KeePassXC"]).is_some()
+        && file_contains_any(binary, &[b"KPXC_CONFIG_LOCAL"]).is_some()
+        && file_contains_any(binary, &[b"localconfig"]).is_some()
+}
+
 fn libreoffice_bootstrap(target: &Target) -> Option<PathBuf> {
     let name = target.resolved_binary.file_name()?.to_str()?;
     if !["soffice", "soffice.exe", "soffice.com"]
@@ -1235,6 +1252,29 @@ fn build_candidates(
                 caveats,
             });
         }
+        Framework::KeePassXC => {
+            // Qt can locate roaming/local settings outside an overridden
+            // HOME on macOS. Bind both native paths explicitly. Private
+            // temp/cache directories also scope the single-instance lock
+            // and Linux's legacy local-settings migration.
+            out.push(CandidateStrategy {
+                tier: 2,
+                name: "keepassxc_profile_configs_plus_env".into(),
+                args: [
+                    "--config",
+                    "{profile_dir}/keepassxc.ini",
+                    "--localconfig",
+                    "{profile_dir}/keepassxc-local.ini",
+                ]
+                .map(str::to_string)
+                .to_vec(),
+                env: os_env_map(),
+                window_stamp: target_os == "windows",
+                caveats: vec![
+                    "Both KeePassXC settings files are profile-local; OS preferences and browser integration still require verification".into(),
+                ],
+            });
+        }
         Framework::Qt | Framework::Gtk | Framework::Unknown => {
             let args = vec!["--user-data-dir={profile_dir}".to_string()];
             let base_env = env_map(&[("SEPARATELY_PROFILE_DIR", "{profile_dir}")]);
@@ -1362,6 +1402,9 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
     let mut framework = if is_telegram_desktop(&target) {
         matched.insert(target.resolved_binary.clone());
         Some((Framework::TelegramDesktop, Confidence::High))
+    } else if is_keepassxc(&target) {
+        matched.insert(target.resolved_binary.clone());
+        Some((Framework::KeePassXC, Confidence::High))
     } else {
         libreoffice_bootstrap(&target).map(|bootstrap| {
             matched.insert(bootstrap);
@@ -1510,7 +1553,7 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
     let (framework, confidence) = framework.unwrap_or((Framework::Unknown, Confidence::Low));
     let requires_verify = matches!(
         framework,
-        Framework::LibreOffice | Framework::TelegramDesktop
+        Framework::LibreOffice | Framework::TelegramDesktop | Framework::KeePassXC
     ) || confidence == Confidence::Low
         || flags.contains("app_sandbox")
         || flags.contains("appimage_fuse");

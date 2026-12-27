@@ -58,11 +58,10 @@ fn os_name() -> &'static str {
 }
 
 fn expected_pass(id: &str) -> bool {
-    if matches!(id, "firefox" | "obsidian") {
+    if matches!(id, "firefox" | "obsidian" | "keepassxc") {
         return true;
     }
     (id == "telegram" && cfg!(any(target_os = "linux", windows)))
-        || (id == "keepassxc" && cfg!(target_os = "linux"))
         || (id == "libreoffice" && cfg!(windows))
 }
 
@@ -1269,6 +1268,9 @@ fn adversarial_probe_gauntlet() {
             {
                 app_failures.push("Telegram did not verify a native per-profile workdir".into());
             }
+            if spec.id == "keepassxc" && detail != "keepassxc_profile_configs_plus_env" {
+                app_failures.push("KeePassXC did not verify both native settings paths".into());
+            }
             if spec.id == "libreoffice"
                 && cfg!(windows)
                 && detail != "libreoffice_profile_url_plus_env"
@@ -1316,6 +1318,20 @@ fn adversarial_probe_gauntlet() {
                                     "emitted recipe tier is {:?}, expected untested",
                                     recipe.verification.tier
                                 ));
+                            }
+                            if spec.id == "keepassxc"
+                                && recipe.args
+                                    != [
+                                        "--config",
+                                        "{profile_dir}/keepassxc.ini",
+                                        "--localconfig",
+                                        "{profile_dir}/keepassxc-local.ini",
+                                    ]
+                            {
+                                app_failures.push(
+                                    "KeePassXC recipe did not retain both private settings paths"
+                                        .into(),
+                                );
                             }
                             if spec.id == "libreoffice"
                                 && cfg!(windows)

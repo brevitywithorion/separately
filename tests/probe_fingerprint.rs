@@ -83,6 +83,61 @@ fn telegram_uses_native_profile_binding_not_embedded_webview_detection() {
 }
 
 #[test]
+fn keepassxc_uses_verified_profile_files_and_refuses_filename_only_matches() {
+    let root = tmp("keepassxc-native-settings");
+    let exe = exe_path(&root, "KeePassXC");
+    let markers = b"MZ\0org.keepassxc.KeePassXC\0KPXC_CONFIG_LOCAL\0localconfig\0";
+    write_executable(&exe, markers);
+    let fp = probe_path(&exe).unwrap();
+    assert_eq!(fp.framework.as_str(), "keepassxc");
+    assert!(fp.requires_verify);
+    assert_eq!(fp.candidate_strategies.len(), 1);
+    let strategy = &fp.candidate_strategies[0];
+    assert_eq!(strategy.name, "keepassxc_profile_configs_plus_env");
+    assert_eq!(strategy.window_stamp, cfg!(windows));
+    assert_eq!(
+        strategy.args,
+        [
+            "--config",
+            "{profile_dir}/keepassxc.ini",
+            "--localconfig",
+            "{profile_dir}/keepassxc-local.ini"
+        ]
+    );
+    assert!(strategy.env.contains_key("TMPDIR"));
+    assert!(strategy.env.contains_key("TEMP"));
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            strategy.env.get("XDG_CACHE_HOME").map(String::as_str),
+            Some("{profile_dir}/cache")
+        );
+    }
+    let yaml = render_recipe(&fp, strategy, "vault-fixture").unwrap();
+    let recipe = parse_recipe(&yaml).unwrap();
+    assert_eq!(recipe.verification.tier, VerificationTier::Untested);
+    assert!(recipe.shareable_paths.is_empty());
+    for name in ["work", "personal"] {
+        let base = root.join("private café profiles");
+        let config_root = profile_dir(&base, &recipe.id, name).join("data");
+        let spec = build_command(&recipe, &base, name, false, Some(&exe)).unwrap();
+        assert_eq!(Path::new(&spec.args[1]), config_root.join("keepassxc.ini"));
+        assert_eq!(
+            Path::new(&spec.args[3]),
+            config_root.join("keepassxc-local.ini")
+        );
+    }
+    let unrelated = exe_path(&root, "other");
+    write_executable(&unrelated, markers);
+    assert_ne!(
+        probe_path(&unrelated).unwrap().framework.as_str(),
+        "keepassxc"
+    );
+    write_executable(&exe, b"MZ\0org.keepassxc.KeePassXC\0localconfig\0");
+    assert_ne!(probe_path(&exe).unwrap().framework.as_str(), "keepassxc");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn libreoffice_bootstrap_requires_matching_launcher_and_product() {
     let root = tmp("libreoffice-bootstrap");
     let program = root.join("program");
