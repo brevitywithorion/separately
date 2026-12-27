@@ -30,20 +30,27 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn is_launch_candidate(path: &Path) -> bool {
+    // Follow normal executable symlinks, but don't let an abandoned file with
+    // no execute bits hide a later install. Spawn still enforces actual access.
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
 pub fn resolve(recipe: &Recipe) -> (Option<PathBuf>, Vec<PathBuf>) {
     let mut checked = vec![];
     for candidate in recipe.executables.get("linux").into_iter().flatten() {
         let p = PathBuf::from(candidate);
         if p.is_absolute() {
             checked.push(p.clone());
-            if p.is_file() {
+            if is_launch_candidate(&p) {
                 return (Some(p), checked);
             }
         } else if let Some(paths) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&paths) {
                 let full = dir.join(&p);
                 checked.push(full.clone());
-                if full.is_file() {
+                if is_launch_candidate(&full) {
                     return (Some(full), checked);
                 }
             }

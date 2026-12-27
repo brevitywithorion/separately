@@ -45,6 +45,99 @@ fn run_copied_binary(
 }
 
 #[test]
+fn profile_reopens_after_a_stale_non_executable_installation() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let home = tmp("profile-executable-fallback");
+    let store = home.join("store");
+    let menu = home.join("menu");
+    let recipes = home.join("recipes");
+    let stale = home.join("stale");
+    let installed = home.join("installed");
+    for dir in [&recipes, &stale, &installed] {
+        fs::create_dir(dir).unwrap();
+    }
+    let disabled = stale.join("disabled-install");
+    let shadow = stale.join("vendor-editor");
+    for path in [&disabled, &shadow] {
+        fs::write(path, "retired installation").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let vendor = installed.join("actual-editor");
+    fs::write(
+        &vendor,
+        "#!/bin/sh\nprintf '%s\\n' reopened >> \"$PRIVATE_DATA/receipt\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    let sh = installed.join("vendor-editor");
+    symlink(&vendor, &sh).unwrap();
+    fs::write(
+        recipes.join("vendor-editor.yaml"),
+        format!(
+            "schema: 1\nid: vendor-editor\nname: Vendor Editor\nstatus: untested\noauth_mode: none\n\
+             detect:\n  linux: [{}]\nexecutables:\n  linux: [{}, vendor-editor]\n\
+             env:\n  PRIVATE_DATA: \"{{profile_dir}}\"\n\
+             verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
+            installed.display(),
+            disabled.display(),
+        ),
+    )
+    .unwrap();
+    let path = std::env::join_paths([&stale, &installed]).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &menu)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_RECIPES_DIR", &recipes)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    let added = run(&["add", "vendor-editor", "work"]);
+    assert!(added.status.success(), "{:?}", added);
+    for _ in 0..2 {
+        let opened = run(&["run", "vendor-editor", "work"]);
+        assert!(opened.status.success(), "{:?}", opened);
+    }
+    let receipt = store.join("profiles/vendor-editor/work/data/receipt");
+    assert_eq!(
+        fs::read_to_string(&receipt).unwrap(),
+        "reopened\nreopened\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&disabled).unwrap(),
+        "retired installation"
+    );
+    assert_eq!(fs::read_to_string(&shadow).unwrap(), "retired installation");
+
+    // An explicit user-selected path is never substituted with a different
+    // executable, and losing all usable installs leaves existing data alone.
+    let explicit = run(&[
+        "run",
+        "vendor-editor",
+        "work",
+        "--binary-path",
+        disabled.to_str().unwrap(),
+    ]);
+    assert_eq!(explicit.status.code(), Some(11), "{:?}", explicit);
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o644)).unwrap();
+    let missing = run(&["run", "vendor-editor", "work"]);
+    assert_eq!(missing.status.code(), Some(10), "{:?}", missing);
+    let error = String::from_utf8(missing.stderr).unwrap();
+    assert!(error.contains("BINARY_NOT_FOUND"), "{error}");
+    for checked in [&disabled, &shadow, &sh] {
+        assert!(error.contains(checked.to_str().unwrap()), "{error}");
+    }
+    assert_eq!(
+        fs::read_to_string(&receipt).unwrap(),
+        "reopened\nreopened\n"
+    );
+}
+
+#[test]
 fn tray_fails_closed_without_a_session_bus() {
     let home = tmp("tray-no-bus");
     let out = Command::new(env!("CARGO_BIN_EXE_separately"))
