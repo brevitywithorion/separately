@@ -634,7 +634,7 @@ fn sandbox_helpers_skip_stale_path_entries_and_keep_the_verified_launcher_after_
 }
 
 #[test]
-fn sandbox_launch_preserves_an_existing_file_at_the_dbus_socket_path() {
+fn sandbox_reopens_without_touching_a_retained_profile_socket_path() {
     if preflight_sandbox().is_err() || which("xdg-dbus-proxy").is_none() {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -662,25 +662,33 @@ fn sandbox_launch_preserves_an_existing_file_at_the_dbus_socket_path() {
     assert!(add.status.success(), "{add:?}");
     let file = store.join("profiles/cursor/work/data/dbus-proxy.sock");
     fs::write(&file, b"keep these existing profile bytes").unwrap();
-    let run = invoke(&[
-        "run",
-        "cursor",
-        "work",
-        "--binary-path",
-        "/bin/true",
-        "--sandbox",
-    ]);
-    assert_eq!(
-        fs::read(&file).ok().as_deref(),
-        Some(b"keep these existing profile bytes".as_slice()),
-        "starting a sandbox must not remove existing profile data"
-    );
-    assert_eq!(run.status.code(), Some(11), "{run:?}");
-    assert!(
-        String::from_utf8_lossy(&run.stderr).contains("already exists"),
-        "{run:?}"
-    );
-    assert!(locked_pids(&store, "cursor", "work").is_empty());
+    for _ in 0..2 {
+        let run = invoke(&[
+            "run",
+            "cursor",
+            "work",
+            "--binary-path",
+            "/bin/true",
+            "--sandbox",
+        ]);
+        assert_eq!(
+            fs::read(&file).ok().as_deref(),
+            Some(b"keep these existing profile bytes".as_slice()),
+            "sandbox reopen must not modify an old profile pathname"
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!stderr.contains("already exists"), "{run:?}");
+        if std::env::var_os("CI").is_some() {
+            assert!(run.status.success(), "{run:?}");
+        } else if !run.status.success() {
+            assert!(
+                stderr.contains("Operation not permitted")
+                    || stderr.contains("bwrap: Can't create file /root: Read-only file system"),
+                "{run:?}"
+            );
+        }
+        assert!(locked_pids(&store, "cursor", "work").is_empty());
+    }
     fs::remove_dir_all(lab).unwrap();
 }
 

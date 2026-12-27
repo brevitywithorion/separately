@@ -141,8 +141,8 @@ pub fn bwrap_plan(
     _args: Vec<String>,
     _extra_binds: Vec<PathBuf>,
     _env: Vec<(String, String)>,
-) -> Vec<String> {
-    Vec::new()
+) -> (Vec<String>, Option<usize>) {
+    (Vec::new(), None)
 }
 
 pub fn doctor_checks(lines: &mut Vec<String>) -> bool {

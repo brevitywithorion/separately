@@ -112,12 +112,12 @@ pub fn bwrap_plan(
     child_args: Vec<String>,
     extra_binds: Vec<PathBuf>,
     env: Vec<(String, String)>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<usize>) {
     host::bwrap_plan(recipe, data_dir, home, exe, child_args, extra_binds, env)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{find_executable_on_path, verified_bwrap};
+pub(crate) use linux::{find_executable_on_path, start_private_dbus_proxy, verified_bwrap};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn verified_bwrap() -> Result<PathBuf, Failure> {

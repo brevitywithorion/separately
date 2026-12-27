@@ -1,11 +1,13 @@
 use crate::{owned_desktop_entry, Failure, Recipe};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct JobState;
 
@@ -356,6 +358,10 @@ pub struct SandboxInputs {
 /// The bwrap argument vector. Order is load-bearing: masks follow the
 /// read-only root bind, and binds come after the tmpfs masks.
 pub fn sandbox_args(i: &SandboxInputs) -> Vec<String> {
+    sandbox_args_with_socket_source(i).0
+}
+
+fn sandbox_args_with_socket_source(i: &SandboxInputs) -> (Vec<String>, Option<usize>) {
     let home = i.home.to_string_lossy().into_owned();
     let data = i.data_dir.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
@@ -429,7 +435,9 @@ pub fn sandbox_args(i: &SandboxInputs) -> Vec<String> {
     if i.dri {
         a.extend(["--ro-bind".into(), "/dev/dri".into(), "/dev/dri".into()]);
     }
+    let mut socket_source = None;
     if let (Some(host), Some(sandbox)) = (&i.dbus_host, &i.dbus_sandbox) {
+        socket_source = Some(a.len() + 1);
         let h = host.to_string_lossy().into_owned();
         let s = sandbox.to_string_lossy().into_owned();
         a.extend(["--bind".into(), h, s.clone()]);
@@ -449,7 +457,7 @@ pub fn sandbox_args(i: &SandboxInputs) -> Vec<String> {
     a.push("--".into());
     a.push(i.exe.clone());
     a.extend(i.args.clone());
-    a
+    (a, socket_source)
 }
 
 fn runtime_uid() -> Option<String> {
@@ -469,7 +477,7 @@ pub fn bwrap_plan(
     args: Vec<String>,
     extra_binds: Vec<PathBuf>,
     env: Vec<(String, String)>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<usize>) {
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
     let wayland = match (&runtime, std::env::var("WAYLAND_DISPLAY").ok()) {
         (Some(dir), Some(display)) if !display.is_empty() => Some(dir.join(display)),
@@ -477,13 +485,15 @@ pub fn bwrap_plan(
     };
     let x11 = std::env::var("DISPLAY").is_ok() && Path::new("/tmp/.X11-unix").is_dir();
     let dri = Path::new("/dev/dri").is_dir();
-    let (dbus_host, dbus_sandbox) = match (
-        std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
-        runtime_uid(),
-    ) {
-        (Some(addr), Some(uid)) if !addr.is_empty() => (
+    let (dbus_host, dbus_sandbox) = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        Ok(addr) if !addr.is_empty() => (
+            // Stable, read-only preview. The live command replaces this slot
+            // with the freshly owned runtime socket, never this profile file.
             Some(data_dir.join("dbus-proxy.sock")),
-            Some(PathBuf::from(format!("/run/user/{uid}/bus"))),
+            Some(runtime_uid().map_or_else(
+                || PathBuf::from("/run/separately/bus"),
+                |uid| PathBuf::from(format!("/run/user/{uid}/bus")),
+            )),
         ),
         _ => (None, None),
     };
@@ -518,7 +528,7 @@ pub fn bwrap_plan(
         lang,
         env,
     };
-    sandbox_args(&inputs)
+    sandbox_args_with_socket_source(&inputs)
 }
 
 /// Fail-closed preflight: bwrap must exist and be able to create a sandbox.
@@ -575,10 +585,78 @@ fn remove_owned_proxy_socket(path: &Path, owned: Option<ProxySocketIdentity>) {
     }
 }
 
+static PROXY_RUNTIME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct ProxyRuntime {
+    dir: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl ProxyRuntime {
+    fn create(parent: &Path) -> io::Result<Self> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        for _ in 0..8 {
+            let sequence = PROXY_RUNTIME_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(
+                "sv-bus-{}-{stamp:x}-{sequence:x}",
+                std::process::id()
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let meta = fs::symlink_metadata(&dir)?;
+                    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+                        return Err(io::Error::other("proxy runtime directory is not private"));
+                    }
+                    return Ok(Self {
+                        dir,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other(
+            "could not allocate a unique proxy runtime directory",
+        ))
+    }
+}
+
+impl Drop for ProxyRuntime {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino)
+        {
+            // Never remove unrelated entries, even if they are in this directory.
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+}
+
+pub(crate) fn start_private_dbus_proxy(addr: &str) -> Result<DbusProxy, Failure> {
+    // A short host path stays within the kernel's UNIX socket path limit
+    // regardless of the profile's location. Never read or delete legacy entries.
+    let runtime =
+        ProxyRuntime::create(Path::new("/tmp")).map_err(|error| Failure::EnvUnsupported {
+            missing: format!("cannot allocate a private D-Bus proxy directory: {error}"),
+            fix: "check that the temporary directory is writable".into(),
+        })?;
+    let mut proxy = start_dbus_proxy(addr, &runtime.dir.join("bus"))?;
+    proxy._runtime = Some(runtime);
+    Ok(proxy)
+}
+
 pub struct DbusProxy {
     child: std::process::Child,
     socket: PathBuf,
     owned_socket: Option<ProxySocketIdentity>,
+    lifetime: UnixStream,
+    _runtime: Option<ProxyRuntime>,
 }
 
 impl DbusProxy {
@@ -624,8 +702,30 @@ pub fn start_dbus_proxy(host_addr: &str, socket: &Path) -> Result<DbusProxy, Fai
             fix: "install xdg-dbus-proxy (Debian/Ubuntu: sudo apt install xdg-dbus-proxy)".into(),
         });
     };
+    let probe_error = |missing| Failure::EnvUnsupported {
+        missing,
+        fix: "check DBUS_SESSION_BUS_ADDRESS and xdg-dbus-proxy".into(),
+    };
+    let (lifetime, sync) = UnixStream::pair().map_err(|error| {
+        probe_error(format!(
+            "could not open D-Bus proxy lifecycle channel: {error}"
+        ))
+    })?;
+    lifetime
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| {
+            probe_error(format!(
+                "could not set D-Bus proxy readiness timeout: {error}"
+            ))
+        })?;
+    // Upstream's bidirectional --fd writes a byte after binding all proxies
+    // and stops on peer close, even if Separately exits without running Drop.
     let mut cmd = Command::new(&proxy);
-    cmd.arg(host_addr).arg(socket).arg("--filter");
+    cmd.stdin(Stdio::from(OwnedFd::from(sync)))
+        .arg("--fd=0")
+        .arg(host_addr)
+        .arg(socket)
+        .arg("--filter");
     for name in [
         "org.freedesktop.portal.Desktop",
         "org.freedesktop.portal.Documents",
@@ -637,39 +737,36 @@ pub fn start_dbus_proxy(host_addr: &str, socket: &Path) -> Result<DbusProxy, Fai
         missing: format!("could not start xdg-dbus-proxy: {e}"),
         fix: "check that xdg-dbus-proxy is executable".into(),
     })?;
+    // Drop the Command's copy of the child end before reading readiness.
+    drop(cmd);
     let mut proxy = DbusProxy {
         child,
         socket: socket.to_path_buf(),
         owned_socket: None,
+        lifetime,
+        _runtime: None,
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let probe_error = |missing| Failure::EnvUnsupported {
-        missing,
-        fix: "check DBUS_SESSION_BUS_ADDRESS and xdg-dbus-proxy".into(),
-    };
-    loop {
-        if let Some(status) = proxy
-            .child
-            .try_wait()
-            .map_err(|error| probe_error(format!("could not check xdg-dbus-proxy: {error}")))?
-        {
-            return Err(probe_error(format!(
-                "xdg-dbus-proxy exited before readiness: {status}"
-            )));
-        }
-        if let Some(identity) = socket_identity(socket) {
-            if UnixStream::connect(socket).is_ok() && socket_identity(socket) == Some(identity) {
-                proxy.owned_socket = Some(identity);
-                return Ok(proxy);
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(probe_error(
-                "xdg-dbus-proxy did not come up within 5 s".into(),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    let mut ready = [0];
+    proxy
+        .lifetime
+        .read_exact(&mut ready)
+        .map_err(|error| probe_error(format!("D-Bus proxy did not report readiness: {error}")))?;
+    proxy.owned_socket = socket_identity(socket);
+    if ready[0] != b'x' || proxy.owned_socket.is_none() {
+        return Err(probe_error(
+            "D-Bus proxy did not create its expected socket".into(),
+        ));
     }
+    if let Some(status) = proxy
+        .child
+        .try_wait()
+        .map_err(|error| probe_error(format!("could not check D-Bus proxy readiness: {error}")))?
+    {
+        return Err(probe_error(format!(
+            "D-Bus proxy exited before launch: {status}"
+        )));
+    }
+    Ok(proxy)
 }
 
 pub fn doctor_checks(lines: &mut Vec<String>) -> bool {
@@ -769,5 +866,72 @@ mod proxy_socket_tests {
         assert_eq!(fs::read_link(&dangling).unwrap(), unrelated);
         assert!(directory.is_dir());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn runtime_uses_fresh_private_directories_and_removes_only_empty_ones() {
+        let first = ProxyRuntime::create(Path::new("/tmp")).unwrap();
+        let second = ProxyRuntime::create(Path::new("/tmp")).unwrap();
+        assert_ne!(first.dir, second.dir);
+        for runtime in [&first, &second] {
+            let metadata = fs::symlink_metadata(&runtime.dir).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+        let retained = first.dir.join("keep");
+        fs::write(&retained, b"retained").unwrap();
+        let empty = second.dir.clone();
+        drop(second);
+        assert!(!empty.exists());
+        drop(first);
+        assert_eq!(fs::read(&retained).unwrap(), b"retained");
+        fs::remove_file(&retained).unwrap();
+        fs::remove_dir(retained.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn native_proxy_owns_its_lifetime_and_removes_its_runtime() {
+        use std::os::unix::net::UnixListener;
+        use std::time::Instant;
+
+        let control = ProxyRuntime::create(Path::new("/tmp")).unwrap();
+        let control_path = control.dir.join("control");
+        match UnixListener::bind(&control_path) {
+            Ok(listener) => {
+                drop(listener);
+                fs::remove_file(control_path).unwrap();
+            }
+            Err(error)
+                if std::env::var_os("CI").is_none()
+                    && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                // Some local runtimes forbid creating AF_UNIX listeners.
+                return;
+            }
+            Err(error) => panic!("native D-Bus socket test is unavailable: {error}"),
+        }
+        let addr = format!("unix:path={}", control.dir.join("unused").display());
+        let mut proxy = start_private_dbus_proxy(&addr).expect("real xdg-dbus-proxy readiness");
+        let socket = proxy.socket().to_path_buf();
+        assert!(socket_identity(&socket).is_some());
+        let (next, opposite) = UnixStream::pair().unwrap();
+        let prior = std::mem::replace(&mut proxy.lifetime, next);
+        drop(prior); // simulate the launcher closing its end without kill/Drop
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = proxy.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "proxy outlived its owner"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(status.success(), "proxy did not stop normally: {status}");
+        drop(opposite);
+        drop(proxy);
+        assert!(
+            !socket.parent().unwrap().exists(),
+            "runtime cleanup left an entry"
+        );
     }
 }

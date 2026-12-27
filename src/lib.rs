@@ -1207,7 +1207,7 @@ pub fn profile_dir(base: &Path, app: &str, profile: &str) -> PathBuf {
     base.join("profiles").join(app).join(profile)
 }
 
-/// Where the filtered session bus proxy listens for this profile.
+/// Legacy profile socket path; live launches use a private runtime path.
 pub fn dbus_proxy_socket(base: &Path, app: &str, profile: &str) -> PathBuf {
     profile_dir(base, app, profile)
         .join("data")
@@ -1642,6 +1642,13 @@ pub fn resolve_executable(
     }
 }
 
+struct PreparedCommand {
+    spec: CommandSpec,
+    bwrap: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    dbus_source: Option<usize>,
+}
+
 pub fn build_command(
     recipe: &Recipe,
     base: &Path,
@@ -1649,7 +1656,7 @@ pub fn build_command(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<CommandSpec, Failure> {
-    build_launch_command(recipe, base, profile, sandbox, binary_path).map(|(spec, _)| spec)
+    build_launch_command(recipe, base, profile, sandbox, binary_path).map(|prepared| prepared.spec)
 }
 
 fn build_launch_command(
@@ -1658,7 +1665,7 @@ fn build_launch_command(
     profile: &str,
     sandbox: bool,
     binary_path: Option<&Path>,
-) -> Result<(CommandSpec, Option<PathBuf>), Failure> {
+) -> Result<PreparedCommand, Failure> {
     if recipe.status == Status::Unsupported {
         return Err(Failure::AppUnsupported {
             app: recipe.id.clone(),
@@ -1735,26 +1742,31 @@ fn build_launch_command(
                 }
             }
         }
-        let bargs = platform::bwrap_plan(recipe, &dir, &home, &exe, args, extra_binds, env.clone());
-        return Ok((
-            CommandSpec {
+        let (bargs, _dbus_source) =
+            platform::bwrap_plan(recipe, &dir, &home, &exe, args, extra_binds, env.clone());
+        return Ok(PreparedCommand {
+            spec: CommandSpec {
                 program: "bwrap".into(),
                 args: bargs,
                 env,
                 working_dir,
             },
-            Some(bwrap),
-        ));
+            bwrap: Some(bwrap),
+            #[cfg(target_os = "linux")]
+            dbus_source: _dbus_source,
+        });
     }
-    Ok((
-        CommandSpec {
+    Ok(PreparedCommand {
+        spec: CommandSpec {
             program: exe,
             args,
             env,
             working_dir,
         },
-        None,
-    ))
+        bwrap: None,
+        #[cfg(target_os = "linux")]
+        dbus_source: None,
+    })
 }
 
 fn desktop_value(value: &str) -> String {
@@ -2163,7 +2175,7 @@ pub fn plan_spec(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<CommandSpec, Failure> {
-    plan_launch_spec(recipe, base, profile, sandbox, binary_path).map(|(spec, _)| spec)
+    plan_launch_spec(recipe, base, profile, sandbox, binary_path).map(|prepared| prepared.spec)
 }
 
 fn plan_launch_spec(
@@ -2172,16 +2184,16 @@ fn plan_launch_spec(
     profile: &str,
     sandbox: bool,
     binary_path: Option<&Path>,
-) -> Result<(CommandSpec, Option<PathBuf>), Failure> {
-    let (mut spec, bwrap) = build_launch_command(recipe, base, profile, sandbox, binary_path)?;
+) -> Result<PreparedCommand, Failure> {
+    let mut prepared = build_launch_command(recipe, base, profile, sandbox, binary_path)?;
     if let Some(entry) = peek_entry(base, &recipe.id, profile) {
         if let Some(proxy) = entry.proxy {
-            spec.env.push(("HTTP_PROXY".into(), proxy.clone()));
-            spec.env.push(("HTTPS_PROXY".into(), proxy));
+            prepared.spec.env.push(("HTTP_PROXY".into(), proxy.clone()));
+            prepared.spec.env.push(("HTTPS_PROXY".into(), proxy));
         }
     }
-    spec.env.sort();
-    Ok((spec, bwrap))
+    prepared.spec.env.sort();
+    Ok(prepared)
 }
 
 pub fn plan_json(
@@ -2364,7 +2376,13 @@ pub fn launch_profile(
     }
     let exe = resolve_executable(&recipe, opts.binary_path.as_deref())?;
     let _profile = ProfileRun::acquire(base, recipe_id, profile)?;
-    let (spec, bwrap) = plan_launch_spec(&recipe, base, profile, opts.sandbox, Some(&exe))?;
+    let prepared = plan_launch_spec(&recipe, base, profile, opts.sandbox, Some(&exe))?;
+    let PreparedCommand {
+        spec,
+        bwrap,
+        #[cfg(target_os = "linux")]
+        dbus_source,
+    } = prepared;
     let data = profile_dir(base, &recipe.id, profile).join("data");
     profile_template::prepare_private_recipe_dirs(base, &data, &recipe.env)?;
     #[cfg(target_os = "linux")]
@@ -2384,16 +2402,20 @@ pub fn launch_profile(
         let _ = ack_oauth(base, &recipe.id, profile);
     }
     #[cfg(target_os = "linux")]
-    let mut dbus_proxy: Option<DbusProxy> = None;
-    #[cfg(target_os = "linux")]
-    if opts.sandbox {
-        if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
-            if !addr.is_empty() {
-                let socket = dbus_proxy_socket(base, &recipe.id, profile);
-                dbus_proxy = Some(start_dbus_proxy(&addr, &socket)?);
-            }
+    let (spec, dbus_proxy) = match dbus_source {
+        Some(index) => {
+            let addr =
+                std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| Failure::EnvUnsupported {
+                    missing: "D-Bus session address disappeared before launch".into(),
+                    fix: "start Separately from an active desktop session".into(),
+                })?;
+            let proxy = platform::start_private_dbus_proxy(&addr)?;
+            let mut spec = spec;
+            spec.args[index] = proxy.socket().to_string_lossy().into_owned();
+            (spec, Some(proxy))
         }
-    }
+        None => (spec, None),
+    };
     let mut cmd = Command::new(bwrap.as_deref().unwrap_or_else(|| Path::new(&spec.program)));
     if let Some(path) = &spec.working_dir {
         // Recheck before selecting the directory, rather than trusting stale
