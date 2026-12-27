@@ -1656,7 +1656,8 @@ pub fn build_command(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<CommandSpec, Failure> {
-    build_launch_command(recipe, base, profile, sandbox, binary_path).map(|prepared| prepared.spec)
+    build_launch_command(recipe, base, profile, sandbox, binary_path, None)
+        .map(|prepared| prepared.spec)
 }
 
 fn build_launch_command(
@@ -1665,6 +1666,7 @@ fn build_launch_command(
     profile: &str,
     sandbox: bool,
     binary_path: Option<&Path>,
+    profile_proxy: Option<&str>,
 ) -> Result<PreparedCommand, Failure> {
     if recipe.status == Status::Unsupported {
         return Err(Failure::AppUnsupported {
@@ -1716,11 +1718,26 @@ fn build_launch_command(
     if recipe.args.iter().any(|a| a.starts_with("--user-data-dir")) {
         args.push(format!("--class=separately-{}-{}", recipe.id, profile));
     }
-    let env: Vec<(String, String)> = recipe
+    let mut env: Vec<(String, String)> = recipe
         .env
         .iter()
         .map(|(k, v)| (k.clone(), fill(v)))
         .collect();
+    if let Some(proxy) = profile_proxy {
+        // Resolve the profile preference before rendering either a normal
+        // process environment or bwrap's inner environment. Duplicate keys
+        // would otherwise let recipe order or an inherited alias win.
+        const PROXY_KEYS: [&str; 2] = ["HTTP_PROXY", "HTTPS_PROXY"];
+        env.retain(|(key, _)| !PROXY_KEYS.iter().any(|name| key.eq_ignore_ascii_case(name)));
+        for key in PROXY_KEYS {
+            env.push((key.into(), proxy.into()));
+            // Windows environment key matching is case insensitive.
+            // Other systems need both spellings for clients such as curl.
+            #[cfg(not(windows))]
+            env.push((key.to_ascii_lowercase(), proxy.into()));
+        }
+        env.sort_unstable();
+    }
     if sandbox {
         let bwrap = platform::verified_bwrap()?;
         // A plan can name a profile before it exists; only an actual launch
@@ -2167,7 +2184,7 @@ fn peek_entry(base: &Path, app: &str, profile: &str) -> Option<Entry> {
 }
 
 /// The launch plan plus the profile's stored environment: a per-profile
-/// proxy is injected as HTTP_PROXY / HTTPS_PROXY.
+/// proxy overrides HTTP(S) proxy aliases in the effective environment.
 pub fn plan_spec(
     recipe: &Recipe,
     base: &Path,
@@ -2185,15 +2202,15 @@ fn plan_launch_spec(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<PreparedCommand, Failure> {
-    let mut prepared = build_launch_command(recipe, base, profile, sandbox, binary_path)?;
-    if let Some(entry) = peek_entry(base, &recipe.id, profile) {
-        if let Some(proxy) = entry.proxy {
-            prepared.spec.env.push(("HTTP_PROXY".into(), proxy.clone()));
-            prepared.spec.env.push(("HTTPS_PROXY".into(), proxy));
-        }
-    }
-    prepared.spec.env.sort();
-    Ok(prepared)
+    let proxy = peek_entry(base, &recipe.id, profile).and_then(|entry| entry.proxy);
+    build_launch_command(
+        recipe,
+        base,
+        profile,
+        sandbox,
+        binary_path,
+        proxy.as_deref(),
+    )
 }
 
 pub fn plan_json(

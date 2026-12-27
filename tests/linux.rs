@@ -259,6 +259,107 @@ fn profile_reopens_after_a_stale_non_executable_installation() {
 }
 
 #[test]
+fn checked_profile_proxy_wins_in_actual_launch_and_sandbox_plan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lab = tmp("profile-proxy-precedence");
+    let store = lab.join("store");
+    let recipes = lab.join("recipes");
+    let vendor = lab.join("editor");
+    fs::create_dir(&recipes).unwrap();
+    fs::write(
+        &vendor,
+        "#!/bin/sh\nprintf '%s\\n' \"$HTTP_PROXY\" \"$HTTPS_PROXY\" \"$http_proxy\" \"$https_proxy\" \"$NO_PROXY\" \"$AUX_SETTING\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        recipes.join("proxy-editor.yaml"),
+        format!(
+            "schema: 1\nid: proxy-editor\nname: Proxy Editor\nstatus: untested\noauth_mode: none\n\
+             detect:\n  linux: [{}]\nexecutables:\n  linux: [{}]\n\
+             env:\n  HTTP_PROXY: http://z-recipe.test:8080\n\
+             verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
+            vendor.display(),
+            vendor.display(),
+        ),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_RECIPES_DIR", &recipes)
+            .env("XDG_DATA_HOME", lab.join("menu"))
+            .env("HTTP_PROXY", "http://ambient-upper.test:8080")
+            .env("HTTPS_PROXY", "http://ambient-upper.test:8080")
+            .env("http_proxy", "http://ambient-lower.test:8080")
+            .env("https_proxy", "http://ambient-lower.test:8080")
+            .env("NO_PROXY", "localhost,.private.test")
+            .env("AUX_SETTING", "preserved")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()
+            .unwrap()
+    };
+    const SELECTED: &str = "http://127.0.0.1:3128";
+    for (name, proxy) in [("proxied", Some(SELECTED)), ("plain", None)] {
+        let mut args = vec!["add", "proxy-editor", name];
+        if let Some(proxy) = proxy {
+            args.extend(["--proxy", proxy]);
+        }
+        let add = invoke(&args);
+        assert!(add.status.success(), "{add:?}");
+    }
+
+    let proxied = invoke(&["run", "proxy-editor", "proxied"]);
+    assert!(proxied.status.success(), "{proxied:?}");
+    let stdout = String::from_utf8(proxied.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            SELECTED,
+            SELECTED,
+            SELECTED,
+            SELECTED,
+            "localhost,.private.test",
+            "preserved"
+        ],
+        "the launched app must see the selected profile proxy, with exceptions unchanged"
+    );
+    let plain = invoke(&["run", "proxy-editor", "plain"]);
+    assert!(plain.status.success(), "{plain:?}");
+    let stdout = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "http://z-recipe.test:8080",
+            "http://ambient-upper.test:8080",
+            "http://ambient-lower.test:8080",
+            "http://ambient-lower.test:8080",
+            "localhost,.private.test",
+            "preserved",
+        ],
+        "an unproxied profile still follows its recipe and inherited defaults"
+    );
+
+    if preflight_sandbox().is_ok() {
+        let plan = invoke(&["plan", "proxy-editor", "proxied", "--sandbox", "--json"]);
+        assert!(plan.status.success(), "{plan:?}");
+        let json = String::from_utf8(plan.stdout).unwrap();
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert!(
+                json.contains(&format!(r#""--setenv","{name}","{SELECTED}""#)),
+                "the selected proxy must reach bubblewrap's inner environment: {json}"
+            );
+        }
+        assert!(!json.contains("recipe.test"), "{json}");
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "Linux CI requires bwrap");
+    }
+    fs::remove_dir_all(lab).unwrap();
+}
+
+#[test]
 fn tray_fails_closed_without_a_session_bus() {
     let home = tmp("tray-no-bus");
     let out = Command::new(env!("CARGO_BIN_EXE_separately"))

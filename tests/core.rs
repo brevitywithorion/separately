@@ -732,16 +732,37 @@ fn proxy_is_stored_and_injected_into_the_plan() {
         .get(&("cursor".to_string(), "proxied".to_string()))
         .unwrap();
     assert_eq!(entry.proxy.as_deref(), Some("http://127.0.0.1:8080"));
-    let r = find_recipe("cursor").unwrap();
+    let mut r = find_recipe("cursor").unwrap();
+    r.env
+        .insert("HTTP_PROXY".into(), "http://recipe.test:8080".into());
+    r.env
+        .insert("HTTPS_PROXY".into(), "http://recipe.test:8443".into());
     let spec = plan_spec(&r, &base, "proxied", false, None).unwrap();
+    for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
+        let matching: Vec<_> = spec
+            .env
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            matching,
+            ["http://127.0.0.1:8080"],
+            "duplicate or wrong {name}"
+        );
+    }
+    #[cfg(not(windows))]
+    for name in ["http_proxy", "https_proxy"] {
+        assert!(spec
+            .env
+            .iter()
+            .any(|(key, value)| key == name && value == "http://127.0.0.1:8080"));
+    }
+    #[cfg(windows)]
     assert!(spec
         .env
         .iter()
-        .any(|(k, v)| k == "HTTP_PROXY" && v == "http://127.0.0.1:8080"));
-    assert!(spec
-        .env
-        .iter()
-        .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:8080"));
+        .all(|(key, _)| !matches!(key.as_str(), "http_proxy" | "https_proxy")));
     let json = plan_json(&r, &base, "proxied", false, None).unwrap();
     assert!(
         json.contains("[\"HTTP_PROXY\",\"http://127.0.0.1:8080\"]"),

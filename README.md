@@ -51,6 +51,11 @@ StatusNotifierWatcher host (KDE Plasma, XFCE, or a GNOME AppIndicator extension)
 
 Profiles live under the OS data dir (`$XDG_DATA_HOME/separately`, `%APPDATA%\separately`, `~/Library/Application Support/separately`; override with `SEPARATELY_HOME`). A recipe can set `TMPDIR`, `TEMP`, or `TMP` to a subdirectory of `{profile_dir}`. Separately creates that private directory on launch if needed; dry runs leave it untouched, and literal external paths are not created.
 
+With `add --proxy <url>`, the profile's HTTP(S) proxy overrides recipe and
+inherited HTTP(S) proxy variables for that launch, including inside the Linux
+sandbox. `NO_PROXY` exceptions stay in place. This is a preference for apps
+that honor proxy variables, not network enforcement.
+
 A `--sandbox` preview does not create a profile or its sandbox home. It names `bwrap` as the launch program, with the app after `--`. Only a real Separately launch prepares that home. For each sandboxed session, Separately creates a fresh private D-Bus proxy socket outside the profile and stops the proxy when the launcher exits. Old profile socket files and other existing entries are left alone and do not block reopening.
 
 `remove` without `--purge` unregisters a profile but keeps its files. A later
