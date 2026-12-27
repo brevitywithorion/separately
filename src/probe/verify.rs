@@ -147,21 +147,7 @@ impl Session {
             }
             cmd
         };
-        cmd.env("HOME", decoy_home);
-        cmd.env("USERPROFILE", decoy_home);
-        cmd.env("APPDATA", decoy_home.join("AppData").join("Roaming"));
-        cmd.env("LOCALAPPDATA", decoy_home.join("AppData").join("Local"));
-        cmd.env("XDG_CONFIG_HOME", decoy_home.join(".config"));
-        cmd.env("XDG_DATA_HOME", decoy_home.join(".local").join("share"));
-        cmd.env("XDG_CACHE_HOME", decoy_home.join(".cache"));
-        cmd.env("XDG_STATE_HOME", decoy_home.join(".local").join("state"));
-        cmd.env("TMPDIR", decoy_home.join("tmp"));
-        cmd.env("TEMP", decoy_home.join("tmp"));
-        cmd.env("TMP", decoy_home.join("tmp"));
-        cmd.env("SEPARATELY_PROBE", "1");
-        for (key, value) in &strategy.env {
-            cmd.env(key, fill_profile(value, profile_dir));
-        }
+        configure_probe_environment(&mut cmd, &self.root, strategy, profile_dir, decoy_home)?;
         let stdout = fs::File::create(self.root.join(format!("{label}.stdout"))).map_err(|e| {
             Failure::ProbeInconclusive {
                 reason: format!("cannot capture probe stdout: {e}"),
@@ -579,6 +565,37 @@ fn terminate_group(pid: u32, _force: bool) {
 
 #[cfg(not(any(unix, windows)))]
 fn terminate_group(_pid: u32, _force: bool) {}
+
+// Keep command setup independently testable without changing platform launch
+// containment, child ownership, or the observed file gates.
+fn configure_probe_environment(
+    cmd: &mut Command,
+    workspace: &Path,
+    strategy: &CandidateStrategy,
+    profile_dir: &Path,
+    decoy_home: &Path,
+) -> Result<(), Failure> {
+    // Probe the same profile-owned temp layout that the generated recipe
+    // will use on a real launch. Empty directories don't count as evidence
+    // of app writes, and literal external paths are never provisioned.
+    crate::profile_template::prepare_private_temp_dirs(workspace, profile_dir, &strategy.env)?;
+    cmd.env("HOME", decoy_home);
+    cmd.env("USERPROFILE", decoy_home);
+    cmd.env("APPDATA", decoy_home.join("AppData").join("Roaming"));
+    cmd.env("LOCALAPPDATA", decoy_home.join("AppData").join("Local"));
+    cmd.env("XDG_CONFIG_HOME", decoy_home.join(".config"));
+    cmd.env("XDG_DATA_HOME", decoy_home.join(".local").join("share"));
+    cmd.env("XDG_CACHE_HOME", decoy_home.join(".cache"));
+    cmd.env("XDG_STATE_HOME", decoy_home.join(".local").join("state"));
+    cmd.env("TMPDIR", decoy_home.join("tmp"));
+    cmd.env("TEMP", decoy_home.join("tmp"));
+    cmd.env("TMP", decoy_home.join("tmp"));
+    cmd.env("SEPARATELY_PROBE", "1");
+    for (key, value) in &strategy.env {
+        cmd.env(key, fill_profile(value, profile_dir));
+    }
+    Ok(())
+}
 
 fn fill_profile(text: &str, profile_dir: &Path) -> String {
     crate::profile_template::expand(text, profile_dir)
@@ -1391,5 +1408,58 @@ mod workspace_cleanup_tests {
         assert!(
             fs::symlink_metadata(&root).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod probe_temp_environment_tests {
+    use super::*;
+
+    #[test]
+    fn probe_stages_private_temp_before_a_real_child_needs_it() {
+        let root = make_workdir().unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let decoy = root.join("decoy");
+            let first = root.join("profile-a");
+            let second = root.join("profile-b");
+            let baseline = prepare_workspace(&decoy, &first, &second).unwrap();
+            let strategy = CandidateStrategy {
+                tier: 2,
+                name: "test_private_profile_temp".into(),
+                args: vec![],
+                env: ["TMPDIR", "TEMP", "TMP"]
+                    .into_iter()
+                    .map(|key| (key.into(), "{profile_dir}/private tmp/session".into()))
+                    .collect(),
+                window_stamp: false,
+                caveats: vec![],
+            };
+            for profile in [&first, &second] {
+                let mut child = Command::new("mktemp");
+                configure_probe_environment(&mut child, &root, &strategy, profile, &decoy).unwrap();
+                assert_eq!(count_files(profile), 0, "setup is not app-written evidence");
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let marker = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+                assert_eq!(
+                    marker.parent(),
+                    Some(profile.join("private tmp/session").as_path())
+                );
+                assert_eq!(
+                    count_files(profile),
+                    1,
+                    "the real process wrote the only file"
+                );
+            }
+            assert!(diff_snapshots(&baseline, &snapshot_tree(&decoy)).is_empty());
+        });
+        fs::remove_dir_all(root).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
     }
 }

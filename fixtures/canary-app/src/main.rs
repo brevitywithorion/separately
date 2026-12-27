@@ -100,6 +100,17 @@ fn main() {
         }
     };
 
+    if env_flag("CANARY_REQUIRE_READY_TEMP") {
+        let marker = std::env::temp_dir().join(format!("canary-startup-{}", std::process::id()));
+        if let Err(error) = fs::write(&marker, b"temporary directory ready") {
+            eprintln!(
+                "canary-app: cannot write startup file {}: {error}",
+                marker.display()
+            );
+            exit(2);
+        }
+    }
+
     let mut collapse_lock: Option<PathBuf> = None;
     if collapse_second {
         let path = home_dir().join(".canary-collapse.lock");

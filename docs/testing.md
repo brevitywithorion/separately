@@ -53,6 +53,12 @@ both profiles to write state independently with no leaks. The flag is not
 a sandbox override and is never passed to Gecko on Linux or macOS. A pass
 for these fixtures does not replace the official browser gauntlet.
 
+Before either probe app starts, an environment strategy that sets
+`TMPDIR`, `TMP`, or `TEMP` to a child of `{profile_dir}` prepares that
+profile-owned directory using the production launch policy. The empty
+directory is not evidence of app writes. The decoy and host-write checks
+remain unchanged.
+
 Before returning a verified recipe, the probe confirms its own temporary
 workspace is gone (or explicitly retained with `--keep-workdir`). On
 Windows, sharing and deletion errors get one bounded cleanup period. If
