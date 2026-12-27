@@ -13,10 +13,10 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or -not $
     throw 'Run this lifecycle only on a disposable GitHub Windows runner'
 }
 . (Join-Path $PSScriptRoot 'loopback-archive-server.ps1')
+. (Join-Path $PSScriptRoot 'rehearsal-scoop-root.ps1')
 $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
 $work = Join-Path $runnerTemp ("separately-package-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
-$scoop = Join-Path (Resolve-Path -LiteralPath $ScoopRoot) 'bin\scoop.ps1'
 $env:SCOOP = Join-Path $work 'scoop'
 $env:SCOOP_GLOBAL = Join-Path $work 'scoop-global'
 $env:XDG_CONFIG_HOME = Join-Path $work 'tool-config'
@@ -67,6 +67,10 @@ try {
             $result.zipExecutableSha256 = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
         } finally { $stream.Dispose() }
     } finally { $zip.Dispose() }
+
+    $result.stage = 'prepare-pinned-scoop-core'
+    $scoop = Initialize-RehearsalScoopCore -ScoopSource $ScoopRoot -Root $env:SCOOP
+    $result.scoopCoreLayoutVerified = $true
 
     $result.stage = 'serve-unpublished-archive'
     $started = Start-RehearsalArchiveServer -Archive $Archive -Port $port -ExpectedSha256 $result.packageSha256 -ProbeDownload (Join-Path $work 'loopback-verified.zip')
