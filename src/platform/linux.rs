@@ -23,11 +23,11 @@ pub fn watch_windows(_state: &JobState, _aumid: &str, _icon: &Path) -> Option<su
     None
 }
 
-pub fn find_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable_on_path(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
         .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+        .find(|p| is_launch_candidate(p))
 }
 
 fn is_launch_candidate(path: &Path) -> bool {
@@ -522,13 +522,19 @@ pub fn bwrap_plan(
 }
 
 /// Fail-closed preflight: bwrap must exist and be able to create a sandbox.
-pub fn preflight() -> Result<(), Failure> {
-    let Some(bwrap) = find_on_path("bwrap") else {
+pub(crate) fn verified_bwrap() -> Result<PathBuf, Failure> {
+    let Some(bwrap) = find_executable_on_path("bwrap") else {
         return Err(Failure::EnvUnsupported {
             missing: "bubblewrap (bwrap) is required for --sandbox".into(),
             fix: "install bubblewrap (Debian/Ubuntu: sudo apt install bubblewrap)".into(),
         });
     };
+    // The recipe can change current_dir for the app. Keep the same helper
+    // that passed preflight rather than looking it up again on relative PATH.
+    let bwrap = std::path::absolute(&bwrap).map_err(|error| Failure::EnvUnsupported {
+        missing: format!("cannot resolve the bubblewrap path: {error}"),
+        fix: "check the launch directory and PATH".into(),
+    })?;
     let ok = Command::new(&bwrap)
         .args(["--ro-bind", "/", "/", "--", "/bin/true"])
         .status()
@@ -540,7 +546,11 @@ pub fn preflight() -> Result<(), Failure> {
             fix: "run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0, or enable CONFIG_USER_NS".into(),
         });
     }
-    Ok(())
+    Ok(bwrap)
+}
+
+pub fn preflight() -> Result<(), Failure> {
+    verified_bwrap().map(|_| ())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -608,7 +618,7 @@ pub fn start_dbus_proxy(host_addr: &str, socket: &Path) -> Result<DbusProxy, Fai
             });
         }
     }
-    let Some(proxy) = find_on_path("xdg-dbus-proxy") else {
+    let Some(proxy) = find_executable_on_path("xdg-dbus-proxy") else {
         return Err(Failure::EnvUnsupported {
             missing: "xdg-dbus-proxy is required for a filtered session bus".into(),
             fix: "install xdg-dbus-proxy (Debian/Ubuntu: sudo apt install xdg-dbus-proxy)".into(),
@@ -664,7 +674,7 @@ pub fn start_dbus_proxy(host_addr: &str, socket: &Path) -> Result<DbusProxy, Fai
 
 pub fn doctor_checks(lines: &mut Vec<String>) -> bool {
     let mut missing = false;
-    if let Some(p) = find_on_path("bwrap") {
+    if let Some(p) = find_executable_on_path("bwrap") {
         lines.push(format!("ok   bwrap: {}", p.display()));
         let ok = Command::new(&p)
             .args(["--ro-bind", "/", "/", "--", "/bin/true"])
@@ -684,7 +694,7 @@ pub fn doctor_checks(lines: &mut Vec<String>) -> bool {
         missing = true;
         lines.push("fail bwrap: not found on PATH (hint: install bubblewrap)".to_string());
     }
-    if let Some(p) = find_on_path("xdg-dbus-proxy") {
+    if let Some(p) = find_executable_on_path("xdg-dbus-proxy") {
         lines.push(format!("ok   dbus-proxy: {}", p.display()));
     } else {
         missing = true;

@@ -537,6 +537,103 @@ fn sandbox_preview_reports_bwrap_not_the_explicit_app_as_its_program() {
 }
 
 #[test]
+fn sandbox_helpers_skip_stale_path_entries_and_keep_the_verified_launcher_after_chdir() {
+    use std::os::unix::fs::symlink;
+
+    let Some(bwrap) = which("bwrap") else {
+        assert!(std::env::var_os("CI").is_none(), "Linux CI requires bwrap");
+        return;
+    };
+    let Some(proxy) = which("xdg-dbus-proxy") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Linux CI requires the bus proxy"
+        );
+        return;
+    };
+    if preflight_sandbox().is_err() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Linux CI requires bwrap preflight"
+        );
+        return;
+    }
+    let lab = tmp("sandbox-helper-path");
+    let stale = lab.join("stale");
+    let valid = lab.join("valid");
+    fs::create_dir(&stale).unwrap();
+    fs::create_dir(&valid).unwrap();
+    for name in ["bwrap", "xdg-dbus-proxy", "xvfb-run"] {
+        fs::write(stale.join(name), "old non-executable helper").unwrap();
+    }
+    symlink(fs::canonicalize(bwrap).unwrap(), valid.join("bwrap")).unwrap();
+    symlink(
+        fs::canonicalize(proxy).unwrap(),
+        valid.join("xdg-dbus-proxy"),
+    )
+    .unwrap();
+
+    let store = lab.join("store");
+    let invoke_on_path = |path: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .current_dir(&lab)
+            .env("PATH", path)
+            .env("SEPARATELY_HOME", &store)
+            .env("XDG_DATA_HOME", lab.join("menu"))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()
+            .unwrap()
+    };
+    let invoke = |args: &[&str]| invoke_on_path("stale:valid", args);
+    let doctor = invoke(&["doctor"]);
+    let report = String::from_utf8(doctor.stdout).unwrap();
+    assert!(report.contains("ok   bwrap: valid/bwrap"), "{report}");
+    assert!(
+        report.contains("ok   bwrap probe: sandbox works"),
+        "{report}"
+    );
+    assert!(
+        report.contains("ok   dbus-proxy: valid/xdg-dbus-proxy"),
+        "{report}"
+    );
+    let probe = invoke(&["doctor", "--probe-env"]);
+    let report = String::from_utf8(probe.stdout).unwrap();
+    assert!(report.contains("ok   probe bwrap: valid/bwrap"), "{report}");
+    assert!(
+        report.contains("fail probe xvfb-run: not found"),
+        "{report}"
+    );
+    assert!(!report.contains("ok   probe xvfb-run:"), "{report}");
+
+    let opts = ["--sandbox", "--binary-path", "/bin/true"];
+    let plan_args = [&["plan", "telegram", "work", "--json"][..], &opts].concat();
+    let missing = invoke_on_path("stale", &plan_args);
+    assert_eq!(missing.status.code(), Some(11), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("bubblewrap (bwrap) is required"));
+    assert!(!store.exists());
+    let plan = invoke(&plan_args);
+    assert!(plan.status.success(), "{plan:?}");
+    assert!(String::from_utf8_lossy(&plan.stdout).contains(r#""binary":"bwrap""#));
+    assert!(!store.exists());
+
+    let added = invoke(&["add", "telegram", "work"]);
+    assert!(added.status.success(), "{added:?}");
+    let run = invoke(&[&["run", "telegram", "work"][..], &opts].concat());
+    let error = String::from_utf8_lossy(&run.stderr);
+    // The fixed launcher reaches real bwrap even though the recipe changes
+    // the child's working directory. Restricted build hosts may reject its
+    // full mounts, unlike the small preflight.
+    if std::env::var_os("CI").is_some() {
+        assert!(run.status.success(), "{run:?}");
+    } else if !run.status.success() {
+        assert!(error.contains("bwrap:"), "{run:?}");
+        assert!(!error.contains("could not launch"), "{run:?}");
+    }
+    fs::remove_dir_all(lab).unwrap();
+}
+
+#[test]
 fn sandbox_launch_preserves_an_existing_file_at_the_dbus_socket_path() {
     if preflight_sandbox().is_err() || which("xdg-dbus-proxy").is_none() {
         assert!(

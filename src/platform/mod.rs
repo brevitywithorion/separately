@@ -117,6 +117,17 @@ pub fn bwrap_plan(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::{find_executable_on_path, verified_bwrap};
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verified_bwrap() -> Result<PathBuf, Failure> {
+    Err(Failure::EnvUnsupported {
+        missing: "--sandbox needs bubblewrap, which is Linux-only".into(),
+        fix: "run without --sandbox on macOS and Windows".into(),
+    })
+}
+
+#[cfg(target_os = "linux")]
 pub use linux::{sandbox_args, start_dbus_proxy, DbusProxy, SandboxInputs};
 
 /// A process-tree tracker (a Windows job object; a no-op elsewhere).

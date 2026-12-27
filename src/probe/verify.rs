@@ -608,14 +608,6 @@ fn fill_profile(text: &str, profile_dir: &Path) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
-}
-
-#[cfg(target_os = "linux")]
 fn effective_home(strategy: &CandidateStrategy, profile_dir: &Path, decoy_home: &Path) -> PathBuf {
     match strategy.env.get("HOME") {
         Some(value) => PathBuf::from(fill_profile(value, profile_dir)),
@@ -634,9 +626,11 @@ fn linux_spawn_command(
     profile_dir: &Path,
     decoy_home: &Path,
 ) -> Result<Command, Failure> {
-    let bwrap = find_on_path("bwrap").ok_or_else(|| Failure::ProbeInconclusive {
-        reason: "bubblewrap is required for Linux probe execution; the target was not started"
-            .into(),
+    let bwrap = crate::platform::find_executable_on_path("bwrap").ok_or_else(|| {
+        Failure::ProbeInconclusive {
+            reason: "bubblewrap is required for Linux probe execution; the target was not started"
+                .into(),
+        }
     })?;
     let host_home = std::env::var_os("HOME").map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.parent().is_some() && path.is_dir())
@@ -707,7 +701,7 @@ mod linux_probe_tests {
 
     #[test]
     fn probe_with_native_workdir_starts_inside_the_profile_in_real_bwrap() {
-        let Some(bwrap) = find_on_path("bwrap") else {
+        let Some(bwrap) = crate::platform::find_executable_on_path("bwrap") else {
             assert!(
                 std::env::var_os("CI").is_none(),
                 "hosted Linux must provide bwrap"
@@ -772,7 +766,7 @@ mod linux_probe_tests {
 
     #[test]
     fn probe_private_devices_keep_null_usable_and_hide_host_home() {
-        let Some(bwrap) = find_on_path("bwrap") else {
+        let Some(bwrap) = crate::platform::find_executable_on_path("bwrap") else {
             assert!(
                 std::env::var_os("CI").is_none(),
                 "hosted Linux must provide bubblewrap"

@@ -1649,6 +1649,16 @@ pub fn build_command(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<CommandSpec, Failure> {
+    build_launch_command(recipe, base, profile, sandbox, binary_path).map(|(spec, _)| spec)
+}
+
+fn build_launch_command(
+    recipe: &Recipe,
+    base: &Path,
+    profile: &str,
+    sandbox: bool,
+    binary_path: Option<&Path>,
+) -> Result<(CommandSpec, Option<PathBuf>), Failure> {
     if recipe.status == Status::Unsupported {
         return Err(Failure::AppUnsupported {
             app: recipe.id.clone(),
@@ -1705,13 +1715,7 @@ pub fn build_command(
         .map(|(k, v)| (k.clone(), fill(v)))
         .collect();
     if sandbox {
-        if os_key() != "linux" {
-            return Err(Failure::EnvUnsupported {
-                missing: "--sandbox needs bubblewrap, which is Linux-only".into(),
-                fix: "run without --sandbox on macOS and Windows".into(),
-            });
-        }
-        platform::preflight_sandbox()?;
+        let bwrap = platform::verified_bwrap()?;
         // A plan can name a profile before it exists; only an actual launch
         // may provision its bind source after acquiring the profile guard.
         let home = dir.join("home");
@@ -1732,19 +1736,25 @@ pub fn build_command(
             }
         }
         let bargs = platform::bwrap_plan(recipe, &dir, &home, &exe, args, extra_binds, env.clone());
-        return Ok(CommandSpec {
-            program: "bwrap".into(),
-            args: bargs,
+        return Ok((
+            CommandSpec {
+                program: "bwrap".into(),
+                args: bargs,
+                env,
+                working_dir,
+            },
+            Some(bwrap),
+        ));
+    }
+    Ok((
+        CommandSpec {
+            program: exe,
+            args,
             env,
             working_dir,
-        });
-    }
-    Ok(CommandSpec {
-        program: exe,
-        args,
-        env,
-        working_dir,
-    })
+        },
+        None,
+    ))
 }
 
 fn desktop_value(value: &str) -> String {
@@ -2153,7 +2163,17 @@ pub fn plan_spec(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<CommandSpec, Failure> {
-    let mut spec = build_command(recipe, base, profile, sandbox, binary_path)?;
+    plan_launch_spec(recipe, base, profile, sandbox, binary_path).map(|(spec, _)| spec)
+}
+
+fn plan_launch_spec(
+    recipe: &Recipe,
+    base: &Path,
+    profile: &str,
+    sandbox: bool,
+    binary_path: Option<&Path>,
+) -> Result<(CommandSpec, Option<PathBuf>), Failure> {
+    let (mut spec, bwrap) = build_launch_command(recipe, base, profile, sandbox, binary_path)?;
     if let Some(entry) = peek_entry(base, &recipe.id, profile) {
         if let Some(proxy) = entry.proxy {
             spec.env.push(("HTTP_PROXY".into(), proxy.clone()));
@@ -2161,7 +2181,7 @@ pub fn plan_spec(
         }
     }
     spec.env.sort();
-    Ok(spec)
+    Ok((spec, bwrap))
 }
 
 pub fn plan_json(
@@ -2344,7 +2364,7 @@ pub fn launch_profile(
     }
     let exe = resolve_executable(&recipe, opts.binary_path.as_deref())?;
     let _profile = ProfileRun::acquire(base, recipe_id, profile)?;
-    let spec = plan_spec(&recipe, base, profile, opts.sandbox, Some(&exe))?;
+    let (spec, bwrap) = plan_launch_spec(&recipe, base, profile, opts.sandbox, Some(&exe))?;
     let data = profile_dir(base, &recipe.id, profile).join("data");
     profile_template::prepare_private_recipe_dirs(base, &data, &recipe.env)?;
     #[cfg(target_os = "linux")]
@@ -2374,7 +2394,7 @@ pub fn launch_profile(
             }
         }
     }
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(bwrap.as_deref().unwrap_or_else(|| Path::new(&spec.program)));
     if let Some(path) = &spec.working_dir {
         // Recheck before selecting the directory, rather than trusting stale
         // launcher output or following a redirected profile root.
