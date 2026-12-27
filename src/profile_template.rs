@@ -8,6 +8,60 @@ use std::path::{Component, Path, PathBuf};
 
 const PROFILE: &str = "{profile_dir}";
 
+pub(crate) const LIBREOFFICE_PROFILE_ARG: &str = "-env:UserInstallation={profile_dir_uri}";
+
+pub(crate) fn expand_arg(template: &str, profile: &Path) -> Result<String, Failure> {
+    if template != LIBREOFFICE_PROFILE_ARG {
+        return Ok(expand(template, profile));
+    }
+    let bad_path = || Failure::EnvUnsupported {
+        missing: "LibreOffice needs a UTF-8 profile path on a local drive".into(),
+        fix: "select a local profile store and try again; LibreOffice was not started".into(),
+    };
+    let absolute = std::path::absolute(profile).map_err(|_| bad_path())?;
+    let uri = local_file_uri(absolute.to_str().ok_or_else(bad_path)?, cfg!(windows))
+        .ok_or_else(bad_path)?;
+    Ok(format!("-env:UserInstallation={uri}"))
+}
+
+fn local_file_uri(path: &str, windows: bool) -> Option<String> {
+    let mut uri = String::from("file://");
+    let body = if windows {
+        // Rust's canonical Windows paths can use the verbatim disk prefix.
+        let disk = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let bytes = disk.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !matches!(bytes[2], b'\\' | b'/')
+        {
+            return None;
+        }
+        uri.push('/');
+        uri.push_str(&disk[..2]);
+        &disk[2..]
+    } else if path.starts_with('/') && !path.starts_with("//") {
+        path
+    } else {
+        return None;
+    };
+    for byte in body.bytes() {
+        match byte {
+            b'\\' if windows => uri.push('/'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(byte as char);
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                uri.push('%');
+                uri.push(HEX[(byte >> 4) as usize] as char);
+                uri.push(HEX[(byte & 15) as usize] as char);
+            }
+        }
+    }
+    Some(uri)
+}
+
 /// Use the same expansion in planned commands, actual launches and probes.
 /// Normalize only the placeholder and its path tail, never unrelated URLs,
 /// fixed recipe arguments or later path-list entries.
@@ -145,6 +199,32 @@ fn windows_separator(ch: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn office_file_uri_encodes_profile_paths_without_changing_normal_arguments() {
+        assert_eq!(
+            local_file_uri(r"\\?\C:\Work profile\café#100%\data", true).as_deref(),
+            Some("file:///C:/Work%20profile/caf%C3%A9%23100%25/data"),
+        );
+        assert_eq!(
+            local_file_uri(r"D:/Office/a $share+note", true).as_deref(),
+            Some("file:///D:/Office/a%20%24share%2Bnote"),
+        );
+        assert_eq!(local_file_uri(r"\\server\share\p", true), None);
+        assert_eq!(local_file_uri(r"\\?\UNC\server\share\p", true), None);
+        assert_eq!(local_file_uri(r"C:current-dir-relative", true), None);
+        assert_eq!(local_file_uri(r"\windows-drive-relative", true), None);
+        assert_eq!(
+            local_file_uri(r"/tmp/café#100%/a\b", false).as_deref(),
+            Some("file:///tmp/caf%C3%A9%23100%25/a%5Cb"),
+        );
+        assert_eq!(local_file_uri("relative/path", false), None);
+        assert_eq!(local_file_uri("//authority/path", false), None);
+        assert_eq!(
+            expand_arg("--proxy=https://host/a/%20", Path::new(".")).unwrap(),
+            "--proxy=https://host/a/%20",
+        );
+    }
 
     #[test]
     fn windows_arguments_and_nested_environment_paths_are_native() {

@@ -142,9 +142,7 @@ impl Session {
         #[cfg(not(target_os = "linux"))]
         let mut cmd = {
             let mut cmd = Command::new(binary);
-            for arg in &strategy.args {
-                cmd.arg(fill_profile(arg, profile_dir));
-            }
+            cmd.args(probe_args(strategy, profile_dir)?);
             cmd
         };
         configure_probe_environment(&mut cmd, &self.root, strategy, profile_dir, decoy_home)?;
@@ -597,6 +595,14 @@ fn configure_probe_environment(
     Ok(())
 }
 
+fn probe_args(strategy: &CandidateStrategy, profile_dir: &Path) -> Result<Vec<String>, Failure> {
+    strategy
+        .args
+        .iter()
+        .map(|arg| crate::profile_template::expand_arg(arg, profile_dir))
+        .collect()
+}
+
 fn fill_profile(text: &str, profile_dir: &Path) -> String {
     crate::profile_template::expand(text, profile_dir)
 }
@@ -644,6 +650,7 @@ fn linux_spawn_command(
         strategy,
         profile_dir,
         decoy_home,
+        &probe_args(strategy, profile_dir)?,
     )
     .ok_or_else(|| Failure::ProbeInconclusive {
         reason: "could not set up the Linux probe home overlay; the target was not started".into(),
@@ -658,6 +665,7 @@ fn linux_probe_in_bwrap(
     strategy: &CandidateStrategy,
     profile_dir: &Path,
     decoy_home: &Path,
+    args: &[String],
 ) -> Option<Command> {
     let effective = effective_home(strategy, profile_dir, decoy_home);
     if effective == host_home || fs::create_dir_all(&effective).is_err() {
@@ -685,9 +693,7 @@ fn linux_probe_in_bwrap(
     }
     cmd.args(["--die-with-parent", "--"]);
     cmd.arg(binary);
-    for arg in &strategy.args {
-        cmd.arg(fill_profile(arg, profile_dir));
-    }
+    cmd.args(args);
     Some(cmd)
 }
 
@@ -763,6 +769,7 @@ mod linux_probe_tests {
             &strategy,
             &profile,
             &decoy,
+            &probe_args(&strategy, &profile).unwrap(),
         )
         .expect("build the real probe sandbox command")
         .output()

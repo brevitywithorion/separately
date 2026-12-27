@@ -1671,7 +1671,11 @@ pub fn build_command(
             })?,
     };
     let fill = |s: &str| profile_template::expand(s, &dir);
-    let mut args: Vec<String> = recipe.args.iter().map(|a| fill(a)).collect();
+    let mut args: Vec<String> = recipe
+        .args
+        .iter()
+        .map(|arg| profile_template::expand_arg(arg, &dir))
+        .collect::<Result<_, _>>()?;
     if recipe.args.iter().any(|a| a.starts_with("--user-data-dir")) {
         args.push(format!("--class=separately-{}-{}", recipe.id, profile));
     }

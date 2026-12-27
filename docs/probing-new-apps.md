@@ -106,6 +106,15 @@ flag override to the recipe so the app writes inside `{profile_dir}`:
 Re-run `separately probe <path> --verify --try-strategies --write` until the
 ladder reports the first full pass.
 
+LibreOffice's native launcher can be recognized from the adjacent product
+bootstrap file. Its candidate uses
+[`-env:UserInstallation`](https://help.libreoffice.org/latest/en-US/text/shared/guide/start_parameters.html)
+with `{profile_dir_uri}`, the local profile converted to a percent-escaped
+file URL. This avoids falling back to LibreOffice's shared preferences folder.
+Portable/unknown launchers are not inferred from the filename alone, and no
+recipe is marked verified from the fingerprint. Keep `--verify` enabled and
+check the host-write report on the platform where you will use it.
+
 ## Community recipe PR flow
 
 1. Run the probe and write the draft recipe (and keep the report):

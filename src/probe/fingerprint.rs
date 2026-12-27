@@ -10,6 +10,7 @@ pub enum Framework {
     ChromiumCef,
     WebView2,
     Gecko,
+    LibreOffice,
     Qt,
     Gtk,
     Unknown,
@@ -23,6 +24,7 @@ impl Framework {
             Framework::ChromiumCef => "chromium_cef",
             Framework::WebView2 => "webview2",
             Framework::Gecko => "gecko",
+            Framework::LibreOffice => "libreoffice",
             Framework::Qt => "qt",
             Framework::Gtk => "gtk",
             Framework::Unknown => "unknown",
@@ -809,6 +811,36 @@ fn find_marker_rels(root_dirs: &[PathBuf], rels: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn libreoffice_bootstrap(target: &Target) -> Option<PathBuf> {
+    let name = target.resolved_binary.file_name()?.to_str()?;
+    if !["soffice", "soffice.exe", "soffice.com"]
+        .iter()
+        .any(|supported| name.eq_ignore_ascii_case(supported))
+    {
+        return None;
+    }
+    let locations = [
+        Some(target.exe_dir.join("bootstrap.ini")),
+        Some(target.exe_dir.join("bootstraprc")),
+        target
+            .bundle_root
+            .as_ref()
+            .map(|bundle| bundle.join("Contents/Resources/bootstraprc")),
+    ];
+    locations.into_iter().flatten().find(|path| {
+        read_limited_text(path, 4096).lines().any(|line| {
+            line.trim()
+                .strip_prefix("ProductKey=")
+                .is_some_and(|value| {
+                    matches!(
+                        value.split_whitespace().next(),
+                        Some("LibreOffice" | "LibreOfficeDev")
+                    )
+                })
+        })
+    })
+}
+
 fn find_marker_name(root_dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     for root in root_dirs {
         let path = root.join(name);
@@ -1123,6 +1155,19 @@ fn build_candidates(
                 caveats,
             });
         }
+        Framework::LibreOffice => {
+            out.push(CandidateStrategy {
+                tier: 2,
+                name: "libreoffice_profile_url_plus_env".into(),
+                args: vec![crate::profile_template::LIBREOFFICE_PROFILE_ARG.into()],
+                env: os_env_map(),
+                window_stamp: false,
+                caveats: vec![
+                    "LibreOffice uses a dedicated file URL for its user profile; requires --verify"
+                        .into(),
+                ],
+            });
+        }
         Framework::Qt | Framework::Gtk | Framework::Unknown => {
             let args = vec!["--user-data-dir={profile_dir}".to_string()];
             let base_env = env_map(&[("SEPARATELY_PROFILE_DIR", "{profile_dir}")]);
@@ -1247,9 +1292,16 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
         }
     }
 
-    let mut framework: Option<(Framework, Confidence)> = None;
+    let mut framework = libreoffice_bootstrap(&target).map(|bootstrap| {
+        matched.insert(bootstrap);
+        (Framework::LibreOffice, Confidence::High)
+    });
 
-    if let Some((path, text)) = find_product_json(&target.root_dirs) {
+    if let Some((path, text)) = framework
+        .is_none()
+        .then(|| find_product_json(&target.root_dirs))
+        .flatten()
+    {
         matched.insert(path);
         if let Some(proto) = json_string_field(&text, "urlProtocol") {
             if let Some(scheme) = normalize_scheme(&proto) {
@@ -1384,7 +1436,8 @@ pub fn probe_path(input: &Path) -> Result<ProbeFingerprint, Failure> {
     }
 
     let (framework, confidence) = framework.unwrap_or((Framework::Unknown, Confidence::Low));
-    let requires_verify = confidence == Confidence::Low
+    let requires_verify = framework == Framework::LibreOffice
+        || confidence == Confidence::Low
         || flags.contains("app_sandbox")
         || flags.contains("appimage_fuse");
     let candidate_strategies = build_candidates(framework, &flags, os_key());

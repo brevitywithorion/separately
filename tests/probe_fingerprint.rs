@@ -35,6 +35,60 @@ fn exe_path(root: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn libreoffice_bootstrap_requires_matching_launcher_and_product() {
+    let root = tmp("libreoffice-bootstrap");
+    let program = root.join("program");
+    let exe = exe_path(&program, "soffice");
+    let bootstrap = program.join(if cfg!(windows) {
+        "bootstrap.ini"
+    } else {
+        "bootstraprc"
+    });
+    write_executable(&exe, b"MZ\x90\x00");
+    write_file(&bootstrap, b"[Bootstrap]\r\nProductKey=LibreOffice 26.8\r\nUserInstallation=$SYSUSERCONFIG/LibreOffice/4\r\n");
+    let fp = probe_path(&exe).unwrap();
+    assert_eq!(fp.framework.as_str(), "libreoffice");
+    assert!(fp.requires_verify);
+    assert!(fp
+        .matched_markers
+        .iter()
+        .any(|p| p.file_name() == bootstrap.file_name()));
+    assert_eq!(fp.candidate_strategies.len(), 1);
+    let candidate = &fp.candidate_strategies[0];
+    assert_eq!(candidate.name, "libreoffice_profile_url_plus_env");
+    assert_eq!(candidate.args, ["-env:UserInstallation={profile_dir_uri}"]);
+    assert!(candidate.env.contains_key("TMPDIR"));
+    assert!(candidate.env.contains_key("TEMP"));
+    let yaml = render_recipe(&fp, candidate, "office-fixture").unwrap();
+    let recipe = parse_recipe(&yaml).unwrap();
+    let profiles = root.join("profiles café#100%");
+    for profile in ["work", "personal"] {
+        let plan = build_command(&recipe, &profiles, profile, false, Some(&exe)).unwrap();
+        let file_url = plan.args[0]
+            .strip_prefix("-env:UserInstallation=file:///")
+            .unwrap();
+        assert!(
+            file_url.ends_with(&format!(
+                "/profiles%20caf%C3%A9%23100%25/profiles/office-fixture/{profile}/data"
+            )),
+            "{file_url}"
+        );
+        assert!(!file_url.contains(['\\', ' ', '#']));
+    }
+    let different_exe = exe_path(&program, "unrelated");
+    write_executable(&different_exe, b"MZ\x90\x00");
+    assert_ne!(
+        probe_path(&different_exe).unwrap().framework.as_str(),
+        "libreoffice"
+    );
+    write_file(
+        &bootstrap,
+        b"[Bootstrap]\nProductKey=AnotherSuite\nUserInstallation=$SYSUSERCONFIG/OtherSuite/4\n",
+    );
+    assert_ne!(probe_path(&exe).unwrap().framework.as_str(), "libreoffice");
+}
+
+#[test]
 fn fingerprints_a_generic_electron_bundle() {
     let root = tmp("electron");
     let exe = exe_path(&root, "electron-app");
