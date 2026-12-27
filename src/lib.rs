@@ -1712,11 +1712,9 @@ pub fn build_command(
             });
         }
         platform::preflight_sandbox()?;
+        // A plan can name a profile before it exists; only an actual launch
+        // may provision its bind source after acquiring the profile guard.
         let home = dir.join("home");
-        fs::create_dir_all(&home).map_err(|e| Failure::PartialSetupRolledBack {
-            step: "sandbox".into(),
-            source: e.to_string(),
-        })?;
         let mut extra_binds: Vec<PathBuf> = vec![];
         if let Some(entry) = peek_entry(base, &recipe.id, profile) {
             for source in entry.links.values() {
@@ -2174,11 +2172,6 @@ pub fn plan_json(
     binary_path: Option<&Path>,
 ) -> Result<String, Failure> {
     let spec = plan_spec(recipe, base, profile, sandbox, binary_path)?;
-    let binary = match binary_path {
-        Some(_) if spec.working_dir.is_some() && !sandbox => spec.program.clone(),
-        Some(p) => p.display().to_string(),
-        None => spec.program.clone(),
-    };
     let data_dir = profile_dir(base, &recipe.id, profile).join("data");
     let isolation_mode = if sandbox { "bubblewrap" } else { "flag-only" };
     let oauth = match recipe.oauth_mode {
@@ -2221,7 +2214,7 @@ pub fn plan_json(
         "{{\"app\":\"{}\",\"args\":[{}],\"binary\":\"{}\",\"data_dir\":\"{}\",\"env\":[{}],\"isolation_mode\":\"{}\",\"oauth_guidance\":\"{}\",\"oauth_mode\":\"{}\",\"profile\":\"{}\"{}{}}}\n",
         json_escape(&recipe.id),
         args.join(","),
-        json_escape(&binary),
+        json_escape(&spec.program),
         json_escape(&data_dir.to_string_lossy()),
         env.join(","),
         isolation_mode,
@@ -2354,6 +2347,10 @@ pub fn launch_profile(
     let spec = plan_spec(&recipe, base, profile, opts.sandbox, Some(&exe))?;
     let data = profile_dir(base, &recipe.id, profile).join("data");
     profile_template::prepare_private_recipe_dirs(base, &data, &recipe.env)?;
+    #[cfg(target_os = "linux")]
+    if opts.sandbox {
+        profile_template::prepare_sandbox_home(base, &data)?;
+    }
     let job = Job::new()?;
     let warning = if opts.no_oauth_warn {
         None

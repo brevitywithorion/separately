@@ -447,6 +447,96 @@ fn sandbox_args_forward_recipe_env_via_setenv() {
 }
 
 #[test]
+fn sandbox_previews_do_not_create_a_store_or_profile_home() {
+    if preflight_sandbox().is_err() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Linux CI must support bubblewrap"
+        );
+        return;
+    }
+    let lab = tmp("sandbox-preview-read-only");
+    let store = lab.join("fresh-store");
+    let menu = lab.join("menu");
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("XDG_DATA_HOME", &menu)
+            .output()
+            .unwrap()
+    };
+    let plan = invoke(&["plan", "cursor", "work", "--sandbox", "--json"]);
+    assert!(plan.status.success(), "{plan:?}");
+    assert!(
+        !store.exists(),
+        "plan created an unregistered profile store"
+    );
+    let plain_recipe = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        !plain_recipe.contains(r#""--ro-bind","","""#),
+        "a bare recipe executable has no parent directory to bind"
+    );
+    let fresh_dry_run = invoke(&["run", "cursor", "work", "--sandbox", "--dry-run", "--json"]);
+    assert!(fresh_dry_run.status.success(), "{fresh_dry_run:?}");
+    assert_eq!(
+        plan.stdout, fresh_dry_run.stdout,
+        "preview forms must agree"
+    );
+    assert!(
+        !store.exists(),
+        "dry run created an unregistered profile store"
+    );
+
+    let added = invoke(&["add", "cursor", "work"]);
+    assert!(added.status.success(), "{added:?}");
+    let sandbox_home = store.join("profiles/cursor/work/data/home");
+    assert!(!sandbox_home.exists());
+    let dry_run = invoke(&["run", "cursor", "work", "--sandbox", "--dry-run", "--json"]);
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    assert!(!sandbox_home.exists(), "dry run provisioned a sandbox home");
+    fs::remove_dir_all(lab).unwrap();
+}
+
+#[test]
+fn sandbox_preview_reports_bwrap_not_the_explicit_app_as_its_program() {
+    if preflight_sandbox().is_err() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Linux CI must support bubblewrap"
+        );
+        return;
+    }
+    let store = tmp("sandbox-preview-program");
+    let args = [
+        "run",
+        "cursor",
+        "work",
+        "--sandbox",
+        "--dry-run",
+        "--binary-path",
+        "/bin/true",
+    ];
+    let print = |opts: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .args(opts)
+            .env("SEPARATELY_HOME", &store)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let text = print(&[]);
+    assert!(text.starts_with("bwrap --ro-bind "), "{text}");
+    assert!(text.contains(" -- /bin/true "), "{text}");
+    let json = print(&["--json"]);
+    assert!(json.contains("\"binary\":\"bwrap\""), "{json}");
+    assert!(json.contains("\"--\",\"/bin/true\""), "{json}");
+    fs::remove_dir_all(store).unwrap();
+}
+
+#[test]
 fn sandbox_hides_real_paths_and_shows_the_profile() {
     if preflight_sandbox().is_err() {
         return;

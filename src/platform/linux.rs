@@ -488,15 +488,18 @@ pub fn bwrap_plan(
         _ => (None, None),
     };
     let lang = std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into());
-    let exe_ro_bind = Path::new(exe).parent().and_then(|dir| {
-        let s = dir.to_string_lossy();
-        let standard = ["/usr", "/bin", "/etc", "/lib", "/opt", "/nix"];
-        if standard.iter().any(|p| s.starts_with(p)) {
-            None
-        } else {
-            Some(dir.to_path_buf())
-        }
-    });
+    let exe_ro_bind = Path::new(exe)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .and_then(|dir| {
+            let s = dir.to_string_lossy();
+            let standard = ["/usr", "/bin", "/etc", "/lib", "/opt", "/nix"];
+            if standard.iter().any(|p| s.starts_with(p)) {
+                None
+            } else {
+                Some(dir.to_path_buf())
+            }
+        });
     let inputs = SandboxInputs {
         home: home.to_path_buf(),
         data_dir: data_dir.to_path_buf(),

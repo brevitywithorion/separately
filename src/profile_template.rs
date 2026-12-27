@@ -145,6 +145,19 @@ pub(crate) fn prepare_private_recipe_dirs(
             targets.insert(rel.to_path_buf());
         }
     }
+    prepare_owned_children(base, data, targets)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_sandbox_home(base: &Path, data: &Path) -> Result<(), Failure> {
+    prepare_owned_children(base, data, BTreeSet::from([PathBuf::from("home")]))
+}
+
+fn prepare_owned_children(
+    base: &Path,
+    data: &Path,
+    targets: BTreeSet<PathBuf>,
+) -> Result<(), Failure> {
     if targets.is_empty() {
         return Ok(());
     }
@@ -217,6 +230,33 @@ fn windows_separator(ch: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_home_setup_requires_an_existing_managed_profile_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "separately-sandbox-home-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let data = root.join("profiles/cursor/work/data");
+        assert!(prepare_sandbox_home(&root, &data).is_err());
+        assert!(!data.exists(), "setup must not recreate a missing profile");
+        fs::create_dir_all(&data).unwrap();
+
+        prepare_sandbox_home(&root, &data).unwrap();
+        let home = data.join("home");
+        assert_eq!(
+            fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(home.join("settings"), b"retain").unwrap();
+        prepare_sandbox_home(&root, &data).unwrap();
+        assert_eq!(fs::read(home.join("settings")).unwrap(), b"retain");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn office_file_uri_encodes_profile_paths_without_changing_normal_arguments() {

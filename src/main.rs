@@ -78,12 +78,7 @@ fn print_plan(
         return Ok(());
     }
     let spec = plan_spec(recipe, base, profile, sandbox, binary_path)?;
-    let program = match binary_path {
-        Some(_) if spec.working_dir.is_some() && !sandbox => spec.program.clone(),
-        Some(p) => p.display().to_string(),
-        None => spec.program.clone(),
-    };
-    println!("{program} {}", spec.args.join(" "));
+    println!("{} {}", spec.program, spec.args.join(" "));
     if let Some(path) = spec.working_dir {
         println!("working directory: {}", path.display());
     }
