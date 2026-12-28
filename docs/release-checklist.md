@@ -45,6 +45,21 @@ Refresh must keep the menu ID and profile data. No system package is installed
 and no vendor app or account is opened. This does not replace the physical
 checks below or prove packaging on Windows/macOS.
 
+The pull-request **Package lifecycle** workflow separately builds exact
+unpublished v0.3.1 .deb and tar.gz archives. Its Linux lane rejects a changed
+checksum, then installs the verified .deb into a fresh alternate `dpkg` root
+using a private database seeded only with the host's actual runtime dependency
+versions. No dependency checks are forced or host database modified. Package
+ownership is exercised in a local user namespace or the disposable hosted
+runner's alternate root; the packaged app itself always launches without
+elevation. An image without dpkg status can use exact public runtime packages
+only if their libraries byte-match what the native loader uses. It launches two canary
+profiles from the installed CLI, reopens both through their real GIO desktop
+entries, purges the package, reinstalls the same bytes, and confirms the same
+profiles still reopen. The receipt keeps the source SHA and archive/binary
+checksums. This is not a system package install, distribution-upgrade test,
+desktop-shell pinning test, or vendor login.
+
 ## 1. Pre-tag: 10-minute physical acceptance matrix
 
 Run this on real machines before creating a `v*.*.*` tag. Promote a recipe to
@@ -80,7 +95,7 @@ Also confirm on Windows:
 
 ### Unpublished Windows package lifecycle in CI
 
-The Windows package lifecycle workflow builds a v0.3.1 ZIP from the exact
+The Windows lane of the Package lifecycle workflow builds a v0.3.1 ZIP from the exact
 pull-request head, using the same packaging script as the release job. It
 uses the rendered Scoop manifest and a runner-local HTTP server, verifies
 the installed executable against the ZIP, launches two canary profiles and

@@ -1,4 +1,4 @@
-name: Windows package lifecycle
+name: Package lifecycle
 
 on:
   pull_request:
@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-package-lifecycle-${{ github.ref }}
+  group: package-lifecycle-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -74,5 +74,74 @@ jobs:
             dist/SHA256SUMS.txt
             dist/manifests/scoop/separately.json
             dist/windows-package-lifecycle.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  linux-deb:
+    name: Linux v0.3.1 Debian package lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PACKAGE_VERSION: '0.3.1'
+      SEPARATELY_DEB_OWNERSHIP_MODE: hosted_alternate_root
+      SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      PACKAGE_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - name: Install native desktop launcher tool
+        shell: bash
+        run: |
+          command -v gio || { sudo apt-get update && sudo apt-get install -y libglib2.0-bin; }
+      - name: Build and checksum the unpublished Linux packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          pwsh -NoProfile -File packaging/stamp-rehearsal-version.ps1 -Version "$PACKAGE_VERSION" -SourceCommit "$SOURCE_COMMIT"
+          rustup target add "$PACKAGE_TARGET"
+          cargo build --locked --release --target "$PACKAGE_TARGET" --workspace
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          binary="target/$PACKAGE_TARGET/release/separately"
+          bash packaging/package-linux-x64.sh "$PACKAGE_VERSION" "$binary" dist
+          bash packaging/verify-linux-x64.sh "$PACKAGE_VERSION" "$binary" dist
+          (cd dist && sha256sum -- *.deb *.tar.gz > SHA256SUMS.txt)
+      - name: Reject a changed archive before installing anything
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="separately-v$PACKAGE_VERSION-$PACKAGE_TARGET"
+          expected="$(awk -v archive="$base.deb" '$2 == archive {print $1}' dist/SHA256SUMS.txt)"
+          bad="$(mktemp -- "$RUNNER_TEMP/separately-checksum-mismatch.XXXXXX.deb")"
+          trap 'rm -f -- "$bad"' EXIT
+          cp -- "dist/$base.deb" "$bad"
+          printf 'intentional checksum mismatch\n' >> "$bad"
+          set +e
+          bash packaging/verify-linux-deb-lifecycle.sh "$PACKAGE_VERSION" "$SOURCE_COMMIT" "$bad" "$expected" \
+            "target/$PACKAGE_TARGET/release/separately" "target/$PACKAGE_TARGET/release/canary-app" dist/linux-deb-rejected.json
+          code=$?
+          set -e
+          test "$code" = 3
+          jq -e '.verified == false and .completed == []' dist/linux-deb-rejected.json
+      - name: Install, reopen both native profiles, purge and reinstall
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="separately-v$PACKAGE_VERSION-$PACKAGE_TARGET"
+          expected="$(awk -v archive="$base.deb" '$2 == archive {print $1}' dist/SHA256SUMS.txt)"
+          bash packaging/verify-linux-deb-lifecycle.sh "$PACKAGE_VERSION" "$SOURCE_COMMIT" "dist/$base.deb" "$expected" \
+            "target/$PACKAGE_TARGET/release/separately" "target/$PACKAGE_TARGET/release/canary-app" dist/linux-deb-lifecycle.json
+          jq -e --arg sha "$SOURCE_COMMIT" '.verified == true and .sourceCommit == $sha and .dependencyEvidence == "host_dpkg_status" and .completed == ["verified_archive","installed_exact_binary","ran_two_distinct_profiles","reopened_both_native_launchers","uninstalled_and_preserved_both","reinstalled_and_reopened_both","final_purge_preserved_both"]' dist/linux-deb-lifecycle.json
+      - name: Preserve the exact unpublished packages and receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-v0.3.1-package-lifecycle
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/linux-deb-*.json
           if-no-files-found: warn
           retention-days: 14
