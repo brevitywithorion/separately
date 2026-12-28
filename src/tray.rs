@@ -1,6 +1,6 @@
 use crate::{
-    add_profile, launch_profile, load_store, locked_pids, profile_dir, recipes::all_recipes,
-    remove_profile, Failure, RunOptions, Status,
+    add_profile, config_link, config_unlink, launch_profile, load_store, locked_pids, profile_dir,
+    recipes::all_recipes, remove_profile, Failure, RunOptions, Status,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -55,6 +55,11 @@ pub fn disk_usage(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if !fs::symlink_metadata(&dir)
+            .is_ok_and(|md| md.is_dir() && !config_unlink::redirected(&md))
+        {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -62,7 +67,7 @@ pub fn disk_usage(path: &Path) -> u64 {
             let Ok(md) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if md.file_type().is_symlink() {
+            if config_unlink::redirected(&md) {
                 continue;
             }
             if md.is_dir() {
@@ -75,21 +80,27 @@ pub fn disk_usage(path: &Path) -> u64 {
     total
 }
 
-fn next_profile_slug(existing: &BTreeSet<(String, String)>, app: &str) -> String {
-    let taken = |name: &str| existing.contains(&(app.to_string(), name.to_string()));
-    for candidate in ["work", "home"] {
-        if !taken(candidate) {
-            return candidate.to_string();
+fn next_profile_slug(
+    base: &Path,
+    existing: &BTreeSet<(String, String)>,
+    app: &str,
+) -> Result<String, Failure> {
+    // Catalog removal without purge intentionally retains the old folder.
+    // Quick Create must not repeatedly offer that occupied name or touch it.
+    let candidates = ["work".to_owned(), "home".to_owned()]
+        .into_iter()
+        .chain((2..=u32::MAX).map(|n| format!("profile-{n}")));
+    for candidate in candidates {
+        if !existing.contains(&(app.to_owned(), candidate.clone()))
+            && config_unlink::inspect(base, &profile_dir(base, app, &candidate))?.is_none()
+        {
+            return Ok(candidate);
         }
     }
-    let mut n = 2u32;
-    loop {
-        let candidate = format!("profile-{n}");
-        if !taken(&candidate) {
-            return candidate;
-        }
-        n += 1;
-    }
+    Err(config_unlink::refuse(
+        &base.join("profiles").join(app),
+        "no available profile names",
+    ))
 }
 
 /// The current tray menu: every profile with its disk usage and live state,
@@ -106,9 +117,26 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
         let recipe = recipes.iter().find(|r| r.id == *app_id);
         let app_name = recipe.map_or(app_id.as_str(), |r| r.name.as_str());
         let runnable = recipe.is_some_and(|r| r.status != Status::Unsupported);
-        let running = !locked_pids(base, app_id, profile).is_empty();
-        let usage = format_bytes(disk_usage(&profile_dir(base, app_id, profile)));
-        let state = if running { "running" } else { "stopped" };
+        let dir = profile_dir(base, app_id, profile);
+        let (known, present) = match config_unlink::inspect(base, &dir) {
+            Ok(Some(md)) if md.is_dir() && !config_unlink::redirected(&md) => (true, true),
+            Ok(None) => (true, false),
+            _ => (false, false),
+        };
+        let running = present && !locked_pids(base, app_id, profile).is_empty();
+        let ready = present && config_link::verify_data_directory(base, &dir.join("data")).is_ok();
+        let usage = if present {
+            format_bytes(disk_usage(&dir))
+        } else {
+            "—".into()
+        };
+        let state = match (known, present, ready, running) {
+            (_, _, _, true) => "running",
+            (false, _, _, _) => "folder unavailable",
+            (true, false, _, _) => "folder missing",
+            (true, true, false, _) => "data folder unavailable",
+            _ => "stopped",
+        };
         let recipe_status = if runnable {
             ""
         } else {
@@ -123,7 +151,7 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
                 app: app_id.clone(),
                 profile: profile.clone(),
             },
-            enabled: runnable && !running,
+            enabled: runnable && ready && !running,
         });
         items.push(TrayMenuItem::Action {
             label: format!("Purge {app_name} ({profile})"),
@@ -131,14 +159,20 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
                 app: app_id.clone(),
                 profile: profile.clone(),
             },
-            enabled: recipe.is_some() && !running,
+            enabled: recipe.is_some() && known && !running,
         });
     }
     items.push(TrayMenuItem::Separator);
     items.push(TrayMenuItem::Header("Create profile".into()));
     let existing: BTreeSet<(String, String)> = entries.keys().cloned().collect();
     for recipe in recipes.iter().filter(|r| r.status != Status::Unsupported) {
-        let profile = next_profile_slug(&existing, &recipe.id);
+        let Ok(profile) = next_profile_slug(base, &existing, &recipe.id) else {
+            items.push(TrayMenuItem::Header(format!(
+                "Cannot create {} profile (folder unavailable)",
+                recipe.name
+            )));
+            continue;
+        };
         items.push(TrayMenuItem::Action {
             label: format!("Create {} profile '{profile}'", recipe.name),
             action: TrayAction::Create {
