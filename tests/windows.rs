@@ -63,6 +63,59 @@ fn app_user_model_id_key_is_registered_and_removed() {
 }
 
 #[test]
+fn purge_sharing_violation_preserves_native_profile_registration() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let home = tmp("purge-retains-registered-shortcut");
+    let added = call(&home, &["add", "cursor", "work"]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let dir = home.join("profiles/cursor/work");
+    let shortcut = dir.join("cursor-work.lnk");
+    let original_link = fs::read(&shortcut).unwrap();
+    let data = dir.join("data/account-state");
+    fs::write(&data, b"original account state").unwrap();
+    let original_catalog = fs::read(home.join("profiles.json")).unwrap();
+    let id = app_id(&home, "work");
+    let key = registry_key(&id);
+    let original_key = reg_query(&key, Some("SeparatelyOwnerV1"));
+    assert!(original_key.status.success());
+
+    // A normal Windows handle without FILE_SHARE_DELETE makes moving this
+    // disposable directory fail. It does not prevent reading its receipt or
+    // removing its shortcut, so an incorrect early cleanup is observable.
+    let pin = fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&dir)
+        .unwrap();
+    let failed = call(&home, &["remove", "cursor", "work", "--purge"]);
+    drop(pin);
+    assert_eq!(code(&failed), 31, "{}", stderr(&failed));
+    assert!(stderr(&failed).contains("purge quarantine move"));
+    assert_eq!(
+        fs::read(home.join("profiles.json")).unwrap(),
+        original_catalog
+    );
+    assert_eq!(fs::read(&data).unwrap(), b"original account state");
+    assert_eq!(fs::read(&shortcut).unwrap(), original_link);
+    assert_eq!(inspect_shortcut(&shortcut).0, id);
+    let restored_key = reg_query(&key, Some("SeparatelyOwnerV1"));
+    assert!(restored_key.status.success());
+    assert_eq!(restored_key.stdout, original_key.stdout);
+
+    let retry = call(&home, &["remove", "cursor", "work", "--purge"]);
+    assert_eq!(code(&retry), 0, "{}", stderr(&retry));
+    assert!(!dir.exists());
+    assert!(!reg_query(&key, None).status.success());
+    assert!(separately::load_store(&home).unwrap().is_empty());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn stamp_windows_exits_cleanly_with_the_profile() {
     let h = tmp("stamp");
     let added = call(&h, &["add", "cursor", "stamp"]);

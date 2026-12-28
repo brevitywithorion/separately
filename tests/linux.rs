@@ -166,6 +166,117 @@ fn run_copied_binary(
 }
 
 #[test]
+fn failed_purge_keeps_registered_native_launcher_and_profile_reopens() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let lab = tmp("purge-keeps-native-launcher");
+    let store = lab.join("store");
+    let recipes = lab.join("recipes");
+    let menu = lab.join("menu");
+    let vendor = lab.join("safe-editor");
+    fs::create_dir(&recipes).unwrap();
+    fs::write(
+        &vendor,
+        "#!/bin/sh\nprintf 'reopened' > \"$PRIVATE_DATA/reopened\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        recipes.join("safe-editor.yaml"),
+        format!(
+            "schema: 1\nid: safe-editor\nname: Safe Editor\nstatus: untested\noauth_mode: none\n\
+             detect:\n  linux: [{}]\nexecutables:\n  linux: [{}]\n\
+             env:\n  PRIVATE_DATA: \"{{profile_dir}}\"\n\
+             verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
+            vendor.display(),
+            vendor.display()
+        ),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_separately"))
+            .args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_RECIPES_DIR", &recipes)
+            .env("XDG_DATA_HOME", &menu)
+            .output()
+            .unwrap()
+    };
+    let result = invoke(&["add", "safe-editor", "work"]);
+    assert!(result.status.success(), "{result:?}");
+    let parent = store.join("profiles/safe-editor");
+    let data = parent.join("work/data");
+    let catalog = fs::read(store.join("profiles.json")).unwrap();
+    fs::write(data.join("account-state"), b"original account state").unwrap();
+    let launcher = fs::read_dir(menu.join("applications"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|entry| entry.extension().is_some_and(|ext| ext == "desktop"))
+        .unwrap();
+    let launcher_bytes = fs::read(&launcher).unwrap();
+    let original_mode = fs::metadata(&parent).unwrap().permissions();
+    // Only this disposable profile's parent denies renames. Both the catalog
+    // and the launcher stay writable, so a partial rollback would be visible.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let denied = fs::create_dir(parent.join("permission-check"));
+    if denied.is_ok() {
+        // A root test process can bypass this OS condition.
+        fs::set_permissions(&parent, original_mode).unwrap();
+        fs::remove_dir_all(lab).unwrap();
+        return;
+    }
+    assert_eq!(
+        denied.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let failed = invoke(&["remove", "safe-editor", "work", "--purge"]);
+    fs::set_permissions(&parent, original_mode).unwrap();
+    assert_eq!(failed.status.code(), Some(31), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("purge quarantine move"));
+    assert_eq!(fs::read(store.join("profiles.json")).unwrap(), catalog);
+    assert_eq!(
+        fs::read(data.join("account-state")).unwrap(),
+        b"original account state"
+    );
+    assert_eq!(
+        fs::read(&launcher).expect("rollback must preserve the native launcher"),
+        launcher_bytes
+    );
+    let gio = which("gio");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(gio.is_some(), "hosted Linux must install gio");
+    }
+    if let Some(gio) = gio {
+        let launch = Command::new(gio)
+            .args(["launch", launcher.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(launch.status.success(), "{launch:?}");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut reopened = false;
+        while Instant::now() < deadline {
+            let marker = fs::read(data.join("reopened")).ok();
+            if marker.as_deref() == Some(b"reopened") && !parent.join("work/lock").exists() {
+                reopened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            reopened,
+            "same native launcher must reopen the original profile"
+        );
+    }
+    let purged = invoke(&["remove", "safe-editor", "work", "--purge"]);
+    assert!(purged.status.success(), "{purged:?}");
+    assert!(!launcher.exists());
+    assert!(!data.exists());
+    assert!(load_store(&store).unwrap().is_empty());
+    fs::remove_dir_all(lab).unwrap();
+}
+
+#[test]
 fn desktop_profile_stays_locked_after_its_launcher_exits() {
     check_desktop_handoff_lease(false);
 }

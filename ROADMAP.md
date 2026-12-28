@@ -134,6 +134,11 @@ A release tag requires the CI/schema, canary, real-app E2E, OS artifact, and phy
   data eligible for deletion by `add`. Portable CLI regressions cover existing
   data and a dangling link; reuse of the same name requires moving the old data
   or choosing a new profile name. No automatic reattachment of old account data.
+- If a purge cannot move a profile to quarantine (for example, the parent
+  directory is read-only), restore the catalog without touching the native
+  launcher. Linux exercises failed purge, reopen through the same desktop
+  entry, and successful retry. Cleanup on success uses the moved profile's
+  ownership receipt, not an unverified replacement at the original path.
 - SEP-014: new Windows `.lnk` files and AppUserModelIDs are scoped to the
   registered store; the shortcut records the real CLI and both configuration
   roots. Windows cleanup requires the exact owned marker; existing shared

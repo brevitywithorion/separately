@@ -176,7 +176,10 @@ impl Guard {
         Ok(())
     }
 
-    pub(crate) fn erase(mut self) -> Result<(), EraseError> {
+    pub(crate) fn erase(
+        mut self,
+        after_verified_move: impl FnOnce(&Path),
+    ) -> Result<(), EraseError> {
         self.revalidate().map_err(EraseError::Unchanged)?;
         let Some(native) = self.profile.as_ref() else {
             return Ok(());
@@ -234,6 +237,10 @@ impl Guard {
         // Do not leave a Windows handle to the directory we are about to
         // delete: even a handle sharing DELETE can delay its final removal.
         drop(self.profile.take());
+        // Native launcher ownership receipts live beside the profile's data.
+        // Use only the transferred and verified directory, while it is still
+        // present, to clean up the platform registration.
+        after_verified_move(&quarantined);
         fs::remove_dir_all(&quarantined).map_err(|e| {
             EraseError::Quarantined(purge_error(&quarantined, "quarantined data recovery", e))
         })?;
@@ -275,7 +282,7 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("owner-canary"), b"replacement").unwrap();
         assert!(matches!(
-            checked.erase(),
+            checked.erase(|_| panic!("an unverified move must not clean up native launchers")),
             Err(EraseError::Unchanged(Failure::IsolationBreachRisk { .. }))
         ));
         assert_eq!(
@@ -322,7 +329,7 @@ mod tests {
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("owner-canary"), b"new file").unwrap();
         assert!(matches!(
-            checked.erase(),
+            checked.erase(|_| panic!("an unverified move must not clean up native launchers")),
             Err(EraseError::Unchanged(Failure::IsolationBreachRisk { .. }))
         ));
         assert_eq!(fs::read(app.join("owner-canary")).unwrap(), b"new file");

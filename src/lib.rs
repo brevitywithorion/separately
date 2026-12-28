@@ -1485,11 +1485,13 @@ pub fn remove_profile(base: &Path, app: &str, profile: &str, purge: bool) -> Res
             save_store(base, &previous)?;
             return Err(f);
         }
-        if checked.present() {
-            platform::remove_launcher(base, &dir, &recipe, profile);
-        }
         if purge {
-            match checked.erase() {
+            match checked.erase(|quarantined| {
+                // Cleanup reads the moved profile's ownership receipt. A
+                // failure before quarantine leaves its launcher byte-for-byte
+                // intact, so restoring the catalog also restores usability.
+                platform::remove_launcher(base, quarantined, &recipe, profile);
+            }) {
                 Ok(()) => (),
                 Err(profile_purge::EraseError::Unchanged(f)) => {
                     save_store(base, &previous)?;
@@ -1497,6 +1499,8 @@ pub fn remove_profile(base: &Path, app: &str, profile: &str, purge: bool) -> Res
                 }
                 Err(profile_purge::EraseError::Quarantined(f)) => return Err(f),
             }
+        } else if checked.present() {
+            platform::remove_launcher(base, &dir, &recipe, profile);
         }
     }
     Ok(())
