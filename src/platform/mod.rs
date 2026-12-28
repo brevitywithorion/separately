@@ -122,8 +122,8 @@ pub fn bwrap_plan(
 pub(crate) use linux::{find_executable_on_path, start_private_dbus_proxy, verified_bwrap};
 #[cfg(target_os = "linux")]
 pub(crate) use linux_session::{
-    desktop_worker_running, lend_desktop_worker_lease, prepare_desktop_group,
-    wait_for_desktop_group,
+    desktop_worker_running, desktop_worker_status, lend_desktop_worker_lease,
+    prepare_desktop_group, wait_for_desktop_group,
 };
 
 #[cfg(not(target_os = "linux"))]

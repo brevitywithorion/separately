@@ -1,6 +1,6 @@
 use crate::{
-    add_profile, config_link, config_unlink, launch_profile, load_store, locked_pids, profile_dir,
-    recipes::all_recipes, remove_profile, Failure, RunOptions, Status,
+    add_profile, config_link, config_unlink, launch_profile, load_store, profile_dir,
+    profile_is_running, recipes::all_recipes, remove_profile, Failure, RunOptions, Status,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -123,18 +123,23 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
             Ok(None) => (true, false),
             _ => (false, false),
         };
-        let running = present && !locked_pids(base, app_id, profile).is_empty();
+        let activity = if present {
+            profile_is_running(base, app_id, profile).ok()
+        } else {
+            Some(false)
+        };
         let ready = present && config_link::verify_data_directory(base, &dir.join("data")).is_ok();
         let usage = if present {
             format_bytes(disk_usage(&dir))
         } else {
             "—".into()
         };
-        let state = match (known, present, ready, running) {
-            (_, _, _, true) => "running",
+        let state = match (known, present, ready, activity) {
+            (_, _, _, Some(true)) => "running",
             (false, _, _, _) => "folder unavailable",
             (true, false, _, _) => "folder missing",
             (true, true, false, _) => "data folder unavailable",
+            (_, _, _, None) => "activity unavailable",
             _ => "stopped",
         };
         let recipe_status = if runnable {
@@ -151,7 +156,7 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
                 app: app_id.clone(),
                 profile: profile.clone(),
             },
-            enabled: runnable && ready && !running,
+            enabled: runnable && ready && activity == Some(false),
         });
         items.push(TrayMenuItem::Action {
             label: format!("Purge {app_name} ({profile})"),
@@ -159,7 +164,7 @@ pub fn tray_menu(base: &Path) -> Result<TrayMenu, Failure> {
                 app: app_id.clone(),
                 profile: profile.clone(),
             },
-            enabled: recipe.is_some() && known && !running,
+            enabled: recipe.is_some() && known && activity == Some(false),
         });
     }
     items.push(TrayMenuItem::Separator);

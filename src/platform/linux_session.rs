@@ -102,6 +102,38 @@ pub(crate) fn desktop_worker_running(
     }
 }
 
+// An OFD read lock lives with the same inherited, read-only descriptor as
+// the authoritative flock. A distinct open description can query it without
+// taking a lock and briefly rejecting a simultaneous launch or purge.
+fn worker_status_lock(file: &fs::File, command: i32, kind: i32) -> io::Result<i16> {
+    // SAFETY: flock is an integer-only libc structure. All unused fields
+    // start at zero (including l_pid, required for the OFD commands).
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    // SAFETY: the open File outlives fcntl, which accesses the initialized
+    // structure only during the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), command, &mut lock) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(lock.l_type)
+    }
+}
+
+pub(crate) fn desktop_worker_status(
+    base: &Path,
+    app: &str,
+    profile: &str,
+) -> Result<bool, Failure> {
+    let path = worker_lease_path(base, app, profile);
+    let Some(file) = open_worker_lease(base, &path, false)? else {
+        return Ok(false);
+    };
+    worker_status_lock(&file, libc::F_OFD_GETLK, libc::F_WRLCK)
+        .map(|kind| kind != libc::F_UNLCK as i16)
+        .map_err(lease_error)
+}
+
 pub(crate) fn lend_desktop_worker_lease(
     cmd: &mut Command,
     base: &Path,
@@ -118,6 +150,16 @@ pub(crate) fn lend_desktop_worker_lease(
         },
         fs::TryLockError::Error(error) => lease_error(error),
     })?;
+    if let Err(error) = worker_status_lock(&file, libc::F_OFD_SETLK, libc::F_RDLCK) {
+        // Keep the established lifecycle protection even on a filesystem
+        // that cannot report OFD activity. A query failure stays "unknown".
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+        ) {
+            return Err(lease_error(error));
+        }
+    }
     let fd = file.as_raw_fd();
 
     // SAFETY: the caller keeps this File open through spawn. The child uses

@@ -325,14 +325,15 @@ exit 0
     .unwrap();
     fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(
-        recipes.join("handoff-editor.yaml"),
+        recipes.join("cursor.yaml"),
         format!(
-        "schema: 1\nid: handoff-editor\nname: Handoff Editor\nstatus: untested\noauth_mode: none\n\
+            "schema: 1\nid: cursor\nname: Handoff Editor\nstatus: untested\noauth_mode: none\n\
          detect:\n  linux: [{}]\nexecutables:\n  linux: [{}]\n\
          env:\n  PRIVATE_DATA: \"{{profile_dir}}\"\n\
          verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
-        vendor.display(), vendor.display()
-    ),
+            vendor.display(),
+            vendor.display()
+        ),
     )
     .unwrap();
     let invoker = |args: &[&str]| {
@@ -347,11 +348,9 @@ exit 0
             .stdin(Stdio::null());
         cmd
     };
-    let added = invoker(&["add", "handoff-editor", "work"])
-        .output()
-        .unwrap();
+    let added = invoker(&["add", "cursor", "work"]).output().unwrap();
     assert!(added.status.success(), "{added:?}");
-    let mut running = invoker(&["run", "handoff-editor", "work"])
+    let mut running = invoker(&["run", "cursor", "work"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -367,11 +366,37 @@ exit 0
     let pid = fs::read_to_string(&leader).unwrap();
     await_event(&|| !Path::new("/proc").join(pid.as_str()).exists());
     std::thread::sleep(Duration::from_millis(100));
+    let assert_menu = |active: bool| {
+        let menu = tray_menu(&store).unwrap();
+        let state = if active { " - running" } else { " - stopped" };
+        assert!(
+            menu.items.iter().any(|item| matches!(
+                item, TrayMenuItem::Header(text)
+                    if text.starts_with("Cursor / work") && text.ends_with(state)
+            )),
+            "{menu:?}"
+        );
+        for label in ["Launch Cursor (work)", "Purge Cursor (work)"] {
+            assert!(
+                menu.items.iter().any(|item| matches!(
+                    item, TrayMenuItem::Action { label: actual, enabled, .. }
+                        if actual == label && *enabled != active
+                )),
+                "{menu:?}"
+            );
+        }
+    };
     if crash_controller {
         running.kill().unwrap();
         assert!(!running.wait().unwrap().success());
+        assert!(locked_pids(&store, "cursor", "work").is_empty());
+        assert_eq!(running_profiles(&store, "cursor"), ["work"]);
+        assert_menu(true);
+        let oauth = oauth_run_warning(&store, &find_recipe("cursor").unwrap(), "second")
+            .expect("first login warning");
+        assert!(oauth.contains("profile is running: work"), "{oauth}");
     }
-    let refused = invoker(&["remove", "handoff-editor", "work", "--purge"])
+    let refused = invoker(&["remove", "cursor", "work", "--purge"])
         .output()
         .unwrap();
     assert_eq!(
@@ -379,7 +404,7 @@ exit 0
         Some(30),
         "purge while worker runs: {refused:?}"
     );
-    let mut duplicate = invoker(&["run", "handoff-editor", "work"])
+    let mut duplicate = invoker(&["run", "cursor", "work"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -400,10 +425,10 @@ exit 0
         Some(30),
         "duplicate launch: {duplicate_status}"
     );
-    let purge = invoker(&["remove", "handoff-editor", "work", "--purge"])
+    let purge = invoker(&["remove", "cursor", "work", "--purge"])
         .output()
         .unwrap();
-    let data = store.join("profiles/handoff-editor/work/data");
+    let data = store.join("profiles/cursor/work/data");
     let retained = data.exists();
     fs::write(&release, b"finish").unwrap();
     let until_done = Instant::now() + Duration::from_secs(8);
@@ -426,8 +451,19 @@ exit 0
     // final write, then allow the OS to close its inherited lease.
     let finished = data.join("finished");
     await_event(&|| fs::read_to_string(&finished).is_ok_and(|text| text == "worker finished"));
+    if crash_controller {
+        await_event(&|| running_profiles(&store, "cursor").is_empty());
+        assert_menu(false);
+        let oauth = oauth_run_warning(&store, &find_recipe("cursor").unwrap(), "second")
+            .expect("first login warning");
+        assert!(!oauth.contains("profile is running: work"), "{oauth}");
+        let reopened = invoker(&["run", "cursor", "work"]).output().unwrap();
+        assert!(reopened.status.success(), "{reopened:?}");
+        assert_eq!(fs::read(&finished).unwrap(), b"worker finished");
+        assert_menu(false);
+    }
     let after = loop {
-        let outcome = invoker(&["remove", "handoff-editor", "work", "--purge"])
+        let outcome = invoker(&["remove", "cursor", "work", "--purge"])
             .output()
             .unwrap();
         if outcome.status.code() != Some(30) || Instant::now() >= until_done {

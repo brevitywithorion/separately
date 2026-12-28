@@ -1305,6 +1305,20 @@ pub fn locked_pids(base: &Path, app: &str, profile: &str) -> Vec<u32> {
     runtime_marker::live_pids(base, &profile_dir(base, app, profile)).unwrap_or_default()
 }
 
+// A read-only observation for UI and OAuth guidance, not an authorization
+// grant. Mutation and launch still take the authoritative lifecycle lease.
+pub(crate) fn profile_is_running(base: &Path, app: &str, profile: &str) -> Result<bool, Failure> {
+    slug_profile(app)?;
+    slug_profile(profile)?;
+    let controller_running =
+        !runtime_marker::live_pids(base, &profile_dir(base, app, profile))?.is_empty();
+    #[cfg(target_os = "linux")]
+    if !controller_running {
+        return platform::desktop_worker_status(base, app, profile);
+    }
+    Ok(controller_running)
+}
+
 fn slug_profile(s: &str) -> Result<(), Failure> {
     let ok = s
         .chars()
@@ -2312,7 +2326,7 @@ pub fn running_profiles(base: &Path, app: &str) -> Vec<String> {
         return out;
     };
     for (a, p) in entries.keys() {
-        if a == app && !locked_pids(base, a, p).is_empty() {
+        if a == app && matches!(profile_is_running(base, a, p), Ok(true)) {
             out.push(p.clone());
         }
     }
