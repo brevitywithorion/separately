@@ -26,6 +26,9 @@ jobs:
       - name: Validate disposable Scoop core layout
         shell: pwsh
         run: ./packaging/test-rehearsal-scoop-root.ps1
+      - name: Verify Windows archive provenance checks
+        shell: pwsh
+        run: ./packaging/test-windows-package-provenance.ps1
       - name: Verify release rehearsal stamps only the package version
         shell: pwsh
         run: ./packaging/test-stamp-rehearsal-version.ps1

@@ -115,6 +115,15 @@ the installed executable against the ZIP, launches two canary profiles and
 reopens both native shortcuts, then verifies Scoop uninstall removes the
 binary and shims but preserves the catalog and both profiles' bytes.
 
+A second Windows pass upgrades the checksum-pinned, published v0.3.0 ZIP
+using ordinary `scoop update` against a disposable local manifest. It requires
+Scoop to reject a deliberately modified candidate without changing the active
+v0.3.0 package or either profile. After the real upgrade it removes the old
+version with `scoop cleanup` and reopens both original Windows shortcuts using
+only the candidate binary. Uninstall must still retain the catalog and both
+profiles. The exact `windows-package-upgrade.json` is a separate gate; a fresh
+install receipt cannot substitute for it.
+
 The run uploads the unpublished ZIP, checksum and stage receipt. It tests
 the Scoop user-scope installation only, not WinGet, SmartScreen, real vendor
 logins, physical taskbars, or a GitHub Release. Require a completed receipt

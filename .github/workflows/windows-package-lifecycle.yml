@@ -64,6 +64,41 @@ jobs:
         shell: pwsh
         run: |
           ./packaging/verify-windows-scoop-lifecycle.ps1 -Version $env:PACKAGE_VERSION -SourceCommit $env:SOURCE_COMMIT -ScoopRoot .rehearsal/scoop -Canary "target/$env:PACKAGE_TARGET/release/canary-app.exe" -Archive "dist/separately-v$env:PACKAGE_VERSION-$env:PACKAGE_TARGET.zip" -Manifest dist/manifests/scoop/separately.json -Receipt dist/windows-package-lifecycle.json
+      - name: Verify the published Windows baseline and update in place
+        shell: pwsh
+        run: |
+          $baseline = '0.3.0'
+          $asset = "separately-v$baseline-$env:PACKAGE_TARGET.zip"
+          $baselineHash = '36288f1d2bcd666c25d7d968e506e8e8d847c6dc95c8a3a601436664094ea322'
+          $sumsHash = '70f2f2354d551aacd6ffd430a8b8c4b8e5e0079a08cd488a2f1af544408a4cce'
+          $api = 'https://api.github.com/repos/smresponsibilities/separately/releases/assets'
+          $published = Join-Path $env:RUNNER_TEMP ('separately-v030-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $published | Out-Null
+          $zip = Join-Path $published $asset
+          $sums = Join-Path $published 'SHA256SUMS.txt'
+          try {
+            curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 45 -H 'Accept: application/octet-stream' "$api/938140225" -o $zip
+            if ($LASTEXITCODE -ne 0) { throw 'Could not obtain the published Windows ZIP' }
+            curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 45 -H 'Accept: application/octet-stream' "$api/938140256" -o $sums
+            if ($LASTEXITCODE -ne 0) { throw 'Could not obtain the published checksum manifest' }
+            if ((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant() -cne $baselineHash -or
+                (Get-FileHash -LiteralPath $sums).Hash.ToLowerInvariant() -cne $sumsHash -or
+                @(Get-Content -LiteralPath $sums | Where-Object { $_ -ceq "$baselineHash  $asset" }).Count -ne 1) {
+              throw 'Published release archive or checksum manifest does not match the pinned release digests'
+            }
+            bash packaging/render.sh $baseline ($sums.Replace('\', '/')) ($published.Replace('\', '/') + '/manifests') http://127.0.0.1:8123
+            if ($LASTEXITCODE -ne 0) { throw 'Could not render the published baseline manifest' }
+            $receipt = 'dist/windows-package-upgrade.json'
+            ./packaging/verify-windows-scoop-lifecycle.ps1 -Version $env:PACKAGE_VERSION -SourceCommit $env:SOURCE_COMMIT -ScoopRoot .rehearsal/scoop -Canary "target/$env:PACKAGE_TARGET/release/canary-app.exe" -Archive "dist/separately-v$env:PACKAGE_VERSION-$env:PACKAGE_TARGET.zip" -Manifest dist/manifests/scoop/separately.json -Receipt $receipt -BaselineVersion $baseline -BaselineArchive $zip -BaselineManifest "$published/manifests/scoop/separately.json" -BaselineSha256 $baselineHash
+            $r = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+            if ($r.verified -ne $true -or $r.sourceCommit -cne $env:SOURCE_COMMIT -or $r.baselineArchiveSha256 -cne $baselineHash -or
+                $r.servedArchiveSha256 -cne $r.packageSha256 -or $r.installedExecutableSha256 -cne $r.zipExecutableSha256 -or
+                ($r.baselineNativeShortcutsReopened -join ',') -cne 'work,home' -or ($r.nativeShortcutsReopened -join ',') -cne 'work,home' -or
+                $r.tamperedUpgradeRefusedBaselineRetained -ne $true -or $r.upgradedInPlacePreservedBothProfiles -ne $true -or
+                $r.originalShortcutsReopenedAfterOldVersionCleanup -ne $true -or $r.uninstallPreservedBothProfiles -ne $true) {
+              throw 'Windows upgrade receipt is incomplete or not bound to the exact binaries and source'
+            }
+          } finally { Remove-Item -LiteralPath $published -Recurse -Force }
       - name: Preserve the exact rehearsal ZIP, checksum and receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -73,7 +108,7 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
             dist/manifests/scoop/separately.json
-            dist/windows-package-lifecycle.json
+            dist/windows-package-*.json
           if-no-files-found: warn
           retention-days: 14
 
