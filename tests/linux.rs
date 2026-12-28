@@ -1840,7 +1840,11 @@ fn refresh_legacy_menu_preserves_data_and_never_adopts_an_unowned_launcher() {
     fs::remove_file(dir.join("linux-menu.desktop")).unwrap();
     let original_legacy = fs::read(&old_menu).unwrap();
     let store_bytes = fs::read(store.join("profiles.json")).unwrap();
-    let icon_bytes = fs::read(dir.join("icon.png")).unwrap();
+    let icon = dir.join("icon.png");
+    let icon_bytes = fs::read(&icon).unwrap();
+    let legacy_icon = dir.join("icon.svg");
+    let legacy_icon_bytes = fs::read(&legacy_icon).unwrap();
+    fs::remove_file(&icon).unwrap(); // Published v0.3.0 had no PNG icon.
     let real_data = dir.join("data");
     let sentinel = real_data.join("account");
     fs::write(&sentinel, b"private profile data").unwrap();
@@ -1870,11 +1874,24 @@ fn refresh_legacy_menu_preserves_data_and_never_adopts_an_unowned_launcher() {
 
     let foreign = lab.join("foreign-menu");
     fs::write(&foreign, b"another application's bytes").unwrap();
+    std::os::unix::fs::symlink(&foreign, &icon).unwrap();
+    assert_eq!(refresh().status.code(), Some(31));
+    assert_eq!(fs::read_link(&icon).unwrap(), foreign);
+    assert!(!entry.exists());
+    fs::remove_file(&icon).unwrap();
     std::os::unix::fs::symlink(&foreign, &entry).unwrap();
     assert_eq!(refresh().status.code(), Some(31));
     assert_eq!(fs::read_link(&entry).unwrap(), foreign);
     assert!(!dir.join("linux-menu.path").exists());
     assert!(!dir.join("linux-menu.desktop").exists());
+    assert!(
+        !icon.exists(),
+        "failed registration must roll back its new PNG"
+    );
+    assert!(!fs::read_dir(&dir).unwrap().flatten().any(|entry| entry
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".legacy-icon.pending-")));
     fs::remove_file(&entry).unwrap();
 
     let installed = refresh();
@@ -1883,7 +1900,8 @@ fn refresh_legacy_menu_preserves_data_and_never_adopts_an_unowned_launcher() {
     assert!(entry.is_file());
     assert_eq!(fs::read(&sentinel).unwrap(), b"private profile data");
     assert_eq!(fs::read(store.join("profiles.json")).unwrap(), store_bytes);
-    assert_eq!(fs::read(dir.join("icon.png")).unwrap(), icon_bytes);
+    assert_eq!(fs::read(&icon).unwrap(), icon_bytes);
+    assert_eq!(fs::read(&legacy_icon).unwrap(), legacy_icon_bytes);
     assert_eq!(fs::read(&old_menu).unwrap(), original_legacy);
     assert_eq!(fs::read(&foreign).unwrap(), b"another application's bytes");
 }

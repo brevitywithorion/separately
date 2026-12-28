@@ -226,11 +226,42 @@ fn write_menu(base: &Path, dir: &Path, recipe: &Recipe, profile: &str) -> io::Re
     Ok(path)
 }
 
+fn register_legacy_menu(
+    base: &Path,
+    dir: &Path,
+    recipe: &Recipe,
+    profile: &str,
+    badge: [u8; 3],
+) -> io::Result<PathBuf> {
+    let icon = dir.join("icon.png");
+    match fs::symlink_metadata(&icon) {
+        Ok(_) => return write_menu(base, dir, recipe, profile),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    // v0.3.0 created only an SVG and ICO. Use the recorded badge to create
+    // just the PNG needed by the new store-bound entry; do not load, adopt
+    // or rewrite the legacy icon or any desktop entry owned by another app.
+    if !fs::symlink_metadata(dir.join("icon.svg"))?.is_file() {
+        return Err(invalid_menu("legacy profile icon is not a regular file"));
+    }
+    let staged = crate::store_lock::stage_file(dir, "legacy-icon", &crate::badged_png(badge, 128))?;
+    let created = fs::hard_link(&staged, &icon);
+    let published = created.is_ok();
+    let result = created.and_then(|()| write_menu(base, dir, recipe, profile));
+    if published && result.is_err() && crate::config_unlink::same_regular_file(&staged, &icon) {
+        let _ = fs::remove_file(&icon);
+    }
+    let _ = fs::remove_file(&staged);
+    result
+}
+
 pub fn refresh_menu(
     base: &Path,
     dir: &Path,
     recipe: &Recipe,
     profile: &str,
+    badge: [u8; 3],
 ) -> Result<PathBuf, Failure> {
     let receipt = dir.join(MENU_RECEIPT);
     let reference = dir.join(MENU_COPY);
@@ -245,7 +276,7 @@ pub fn refresh_menu(
     if [&receipt, &reference, &next].into_iter().all(|p| absent(p)) {
         // No registration: introduce a new scoped entry, never adopt the
         // globally named menu written by older releases.
-        return write_menu(base, dir, recipe, profile).map_err(failure);
+        return register_legacy_menu(base, dir, recipe, profile, badge).map_err(failure);
     }
     let ownership = || Failure::LauncherUnverified {
         path: receipt.clone(),

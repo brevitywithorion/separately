@@ -60,6 +60,19 @@ profiles still reopen. The receipt keeps the source SHA and archive/binary
 checksums. This is not a system package install, distribution-upgrade test,
 desktop-shell pinning test, or vendor login.
 
+The same job has a separate **v0.3.0 to v0.3.1 in-place upgrade** receipt.
+It checks the published v0.3.0 release archive against its pinned GitHub
+release SHA-256 and independently checks the release checksum file. It opens
+two profiles from the old binary and original GIO launchers, upgrades the
+same package database without removing the old package first, and reopens
+both original launchers from the original store. It then exercises
+`wrapper-refresh` so the refreshed launchers reopen the intended store even
+with the wrong ambient store and recipes. Legacy profiles need no data or
+config migration: refresh creates only the missing PNG from the recorded
+badge, and the existing legacy launcher, SVG, catalog, and profile settings
+stay unchanged. The receipt then covers package
+purge and reinstall, plus a second successful reopen of both profiles.
+
 ## 1. Pre-tag: 10-minute physical acceptance matrix
 
 Run this on real machines before creating a `v*.*.*` tag. Promote a recipe to

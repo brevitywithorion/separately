@@ -1951,7 +1951,7 @@ pub fn refresh_profile_launcher(base: &Path, app: &str, profile: &str) -> Result
         return Err(missing());
     }
     let lock = StoreLock::acquire(base)?;
-    let _entry = catalog::load_locked(&lock)?
+    let entry = catalog::load_locked(&lock)?
         .remove(&key)
         .ok_or_else(missing)?;
     let recipe = find_recipe(app)?;
@@ -1979,17 +1979,17 @@ pub fn refresh_profile_launcher(base: &Path, app: &str, profile: &str) -> Result
     if !pids.is_empty() {
         return Err(Failure::ProfileLocked { profile: dir, pids });
     }
+    let badge = entry
+        .badge
+        .as_deref()
+        .and_then(badge_colour)
+        .unwrap_or(DEFAULT_BADGE);
     #[cfg(target_os = "macos")]
     {
-        let badge = _entry
-            .badge
-            .as_deref()
-            .and_then(badge_colour)
-            .unwrap_or(DEFAULT_BADGE);
         platform::refresh_wrapper(base, &dir, &recipe, profile, badge)
     }
     #[cfg(target_os = "linux")]
-    platform::refresh_menu(base, &dir, &recipe, profile)
+    platform::refresh_menu(base, &dir, &recipe, profile, badge)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

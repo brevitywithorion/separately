@@ -64,8 +64,9 @@ pub fn refresh_menu(
     dir: &Path,
     recipe: &Recipe,
     profile: &str,
+    badge: [u8; 3],
 ) -> Result<PathBuf, Failure> {
-    host::refresh_menu(base, dir, recipe, profile)
+    host::refresh_menu(base, dir, recipe, profile, badge)
 }
 
 #[cfg(target_os = "windows")]
