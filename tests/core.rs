@@ -596,15 +596,27 @@ fn plan_json_is_a_golden_snapshot() {
     assert_eq!(json, expected);
     let again = plan_json(&recipe, &base, "work", false, None).unwrap();
     assert_eq!(json, again);
-    let overridden = plan_json(
-        &recipe,
-        &base,
-        "work",
-        false,
-        Some(Path::new("/opt/canary")),
-    )
-    .unwrap();
-    assert!(overridden.contains("\"binary\":\"/opt/canary\""));
+    // A slash-rooted path lacks a drive and is not absolute on Windows.
+    // Use a native absolute fixture and check the *complete* JSON again.
+    #[cfg(windows)]
+    let native_absolute = Path::new(r"C:\Sample Applications\canary.exe");
+    #[cfg(not(windows))]
+    let native_absolute = Path::new("/opt/Sample Applications/canary");
+    let render = |path: &Path| plan_json(&recipe, &base, "work", false, Some(path)).unwrap();
+    let expected_with = |path: &Path| {
+        expected.replace(
+            "\"binary\":\"canary\"",
+            &format!(
+                "\"binary\":\"{}\"",
+                path.to_str().unwrap().replace('\\', "\\\\")
+            ),
+        )
+    };
+    assert!(native_absolute.is_absolute());
+    assert_eq!(render(native_absolute), expected_with(native_absolute));
+    let relative = Path::new("portable canary.exe");
+    let anchored = std::env::current_dir().unwrap().join(relative);
+    assert_eq!(render(relative), expected_with(&anchored));
     if os_key() == "linux" {
         let sandboxed = plan_json(&recipe, &base, "work", true, None).unwrap();
         assert!(sandboxed.contains("\"isolation_mode\":\"bubblewrap\""));
