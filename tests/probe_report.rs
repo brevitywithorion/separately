@@ -44,6 +44,161 @@ fn stderr_of(out: &Output) -> String {
 }
 
 #[test]
+fn probe_outputs_never_replace_an_existing_file_or_each_other() {
+    let dir = tmp("keep-existing-outputs");
+    let canary = common::canary_app();
+    let report = dir.join("report.json");
+    let recipe_dir = dir.join("local-recipes");
+    fs::create_dir(&recipe_dir).unwrap();
+    let draft = recipe_dir.join("my-editor.yaml");
+    fs::write(&report, b"retained report bytes").unwrap();
+    fs::write(&draft, b"hand-edited recipe bytes").unwrap();
+
+    let report_result = run_probe(
+        &canary,
+        &["--verify", "--report", report.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(
+        report_result.status.code(),
+        Some(12),
+        "{}; retained file: {:?}",
+        stderr_of(&report_result),
+        fs::read_to_string(&report).unwrap_or_default()
+    );
+    assert_eq!(fs::read(&report).unwrap(), b"retained report bytes");
+    assert!(!stderr_of(&report_result).contains("[probe] phase"));
+
+    let additional_report = dir.join("untouched.json");
+    let recipe_result = run_probe(
+        &canary,
+        &[
+            "--verify",
+            "--id",
+            "my-editor",
+            "--write",
+            "--report",
+            additional_report.to_str().unwrap(),
+        ],
+        &[("SEPARATELY_RECIPES_DIR", recipe_dir.to_str().unwrap())],
+    );
+    assert_eq!(
+        recipe_result.status.code(),
+        Some(12),
+        "{}",
+        stderr_of(&recipe_result)
+    );
+    assert_eq!(fs::read(&draft).unwrap(), b"hand-edited recipe bytes");
+    assert!(
+        !additional_report.exists(),
+        "preflight must not create either output"
+    );
+    assert!(!stderr_of(&recipe_result).contains("[probe] phase"));
+
+    let same = dir.join("draft-with-report");
+    let alias = dir.join(".").join("draft-with-report");
+    let collision = run_probe(
+        &canary,
+        &[
+            "--verify",
+            "--write",
+            same.to_str().unwrap(),
+            "--report",
+            alias.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        collision.status.code(),
+        Some(12),
+        "{}",
+        stderr_of(&collision)
+    );
+    assert!(!same.exists());
+    #[cfg(windows)]
+    {
+        let alias = dir.join("DRAFT-WITH-REPORT");
+        let collision = run_probe(
+            &canary,
+            &[
+                "--verify",
+                "--write",
+                same.to_str().unwrap(),
+                "--report",
+                alias.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            collision.status.code(),
+            Some(12),
+            "{}",
+            stderr_of(&collision)
+        );
+        assert!(!same.exists());
+    }
+
+    let new_path = dir.join("second-report.json");
+    for args in [
+        vec!["--verify", "--report"],
+        vec!["--verify", "--report="],
+        vec!["--verify", "--write="],
+        vec![
+            "--verify",
+            "--report",
+            new_path.to_str().unwrap(),
+            "--report",
+            same.to_str().unwrap(),
+        ],
+    ] {
+        let refused = run_probe(&canary, &args, &[]);
+        assert_eq!(
+            refused.status.code(),
+            Some(12),
+            "{}: {}",
+            args.join(" "),
+            stderr_of(&refused)
+        );
+        assert!(!stderr_of(&refused).contains("[probe] phase"));
+        assert!(!new_path.exists());
+        assert!(!same.exists());
+    }
+}
+
+#[test]
+fn concurrent_probe_output_writers_publish_one_complete_file() {
+    let dir = tmp("concurrent-publish");
+    let output = dir.join("output");
+    let start = std::sync::Barrier::new(2);
+    let recipe = format!("# draft recipe\n{}", "A".repeat(262_144));
+    let report = format!("{{\"report\":\"{}\"}}\n", "B".repeat(262_144));
+    let results = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            start.wait();
+            separately::write_recipe_atomic(&output, &recipe)
+        });
+        let b = scope.spawn(|| {
+            start.wait();
+            separately::write_report_atomic(&output, &report)
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let contents = fs::read_to_string(output).unwrap();
+    match &results {
+        [Ok(()), Err(error)] => {
+            assert_eq!(error.code(), 12);
+            assert_eq!(contents, recipe);
+        }
+        [Err(error), Ok(())] => {
+            assert_eq!(error.code(), 12);
+            assert_eq!(contents, report);
+        }
+        other => panic!("a shared destination needs one winning writer, got {other:?}"),
+    }
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
 fn report_is_written_on_pass_and_failure_without_secret_contents() {
     let dir = tmp("secret");
     let canary = common::canary_app();

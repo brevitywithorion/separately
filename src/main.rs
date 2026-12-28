@@ -15,23 +15,43 @@ fn value(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
-fn write_target(args: &[String]) -> Option<Option<String>> {
-    for (i, arg) in args.iter().enumerate() {
-        if arg == "--write" {
-            return match args.get(i + 1) {
-                Some(next) if !next.starts_with("--") => Some(Some(next.clone())),
-                _ => Some(None),
-            };
+#[derive(Default)]
+struct ProbeOutputArgs<'a> {
+    // Absent: print YAML. Present without a path: use the default recipe file.
+    write: Option<Option<&'a str>>,
+    report: Option<&'a str>,
+}
+
+fn parse_probe_outputs(args: &[String]) -> Result<ProbeOutputArgs<'_>, Failure> {
+    let invalid = |message| Failure::InvalidInput {
+        field: "probe output options".into(),
+        line: 0,
+        message,
+    };
+    let mut out = ProbeOutputArgs::default();
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        if !matches!(flag, "--write" | "--report") {
+            continue;
         }
-        if let Some(rest) = arg.strip_prefix("--write=") {
-            return Some(if rest.is_empty() {
-                None
-            } else {
-                Some(rest.to_string())
-            });
+        let path = inline.or_else(|| args.next_if(|arg| !arg.starts_with("--")));
+        if path.is_some_and(|path| path.trim().is_empty()) {
+            return Err(invalid(format!("{flag} needs a non-empty output filename")));
+        }
+        match flag {
+            "--write" if out.write.is_none() => out.write = Some(path),
+            "--report" if out.report.is_none() => {
+                out.report =
+                    Some(path.ok_or_else(|| invalid("--report needs an output filename".into()))?);
+            }
+            _ => return Err(invalid(format!("duplicate output option {flag}"))),
         }
     }
-    None
+    Ok(out)
 }
 
 fn fail(f: Failure) -> ! {
@@ -422,10 +442,11 @@ fn main() {
             let target = Path::new(&args[1]);
             let verify = flag(&args, "--verify");
             let try_strategies = flag(&args, "--try-strategies");
-            let write = write_target(&args);
+            let output = parse_probe_outputs(&args[2..]).unwrap_or_else(|f| fail(f));
             let progress_json = flag(&args, "--progress-json");
-            let report_path = value(&args, "--report").map(PathBuf::from);
-            let verify_mode = verify || try_strategies || write.is_some() || report_path.is_some();
+            let report_path = output.report.map(Path::new);
+            let verify_mode =
+                verify || try_strategies || output.write.is_some() || report_path.is_some();
             if !verify_mode {
                 match probe_path(target) {
                     Ok(fingerprint) => {
@@ -456,6 +477,15 @@ fn main() {
                     Ok(f) => f,
                     Err(f) => fail(f),
                 };
+                let id = value(&args, "--id")
+                    .unwrap_or_else(|| derive_recipe_id(&fingerprint.resolved_binary));
+                done(validate_recipe_id(&id));
+                let recipe_path = match output.write {
+                    Some(Some(path)) => Some(PathBuf::from(path)),
+                    Some(None) => Some(local_recipes_dir().join(format!("{id}.yaml"))),
+                    None => None,
+                };
+                done(check_probe_outputs(recipe_path.as_deref(), report_path));
                 let mut stream = ProgressStream::new();
                 let mut attempts: Vec<VerifyAttempt> = vec![];
                 let mut winning: Option<CandidateStrategy> = None;
@@ -544,10 +574,6 @@ fn main() {
                     None
                 };
                 if let Some(strategy) = winning_now {
-                    let id = match value(&args, "--id") {
-                        Some(id) => id,
-                        None => derive_recipe_id(&fingerprint.resolved_binary),
-                    };
                     let last = attempts.last();
                     let stamp = last.map(|attempt| attempt.window_stamp).unwrap_or(false)
                         || strategy.window_stamp;
@@ -556,14 +582,9 @@ fn main() {
                         .unwrap_or_default();
                     match render_recipe_verified(&fingerprint, &strategy, &id, stamp, &warnings) {
                         Ok(rendered) => {
-                            let target_path = match &write {
-                                Some(Some(path)) => Some(PathBuf::from(path)),
-                                Some(None) => Some(local_recipes_dir().join(format!("{id}.yaml"))),
-                                None => None,
-                            };
                             let mut write_ok = true;
-                            match target_path {
-                                Some(path) => match write_recipe_atomic(&path, &rendered) {
+                            match recipe_path.as_deref() {
+                                Some(path) => match write_recipe_atomic(path, &rendered) {
                                     Ok(()) => println!(
                                         "wrote draft recipe -> {} (schema v1 valid, tier: untested)",
                                         path.display()
@@ -587,7 +608,7 @@ fn main() {
                         }
                     }
                 }
-                if let Some(path) = report_path.as_ref() {
+                if let Some(path) = report_path {
                     let report = render_report(&ReportData {
                         fingerprint: &fingerprint,
                         attempts: &attempts,

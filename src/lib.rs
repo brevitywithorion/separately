@@ -25,11 +25,11 @@ pub use badge::{badge_colour, badge_rgba, badged_icns, badged_ico, badged_png, D
 pub use docs::{docs_gen, generated_docs, html_escape};
 pub use platform::{preflight_sandbox, Job, WindowWatch};
 pub use probe::{
-    derive_recipe_id, doctor_probe_env, probe_path, probe_preflight, render_recipe,
-    render_recipe_verified, render_report, run_ladder, verify_candidate, write_recipe_atomic,
-    write_report_atomic, CandidateStrategy, Confidence, Framework, LadderResult, LeakEntry,
-    ProbeFingerprint, ProgressStream, ReportData, VerifyAttempt, DEFAULT_PROBE_TIMEOUT_SECS,
-    STABILIZATION_MILLIS,
+    check_probe_outputs, derive_recipe_id, doctor_probe_env, probe_path, probe_preflight,
+    render_recipe, render_recipe_verified, render_report, run_ladder, validate_recipe_id,
+    verify_candidate, write_recipe_atomic, write_report_atomic, CandidateStrategy, Confidence,
+    Framework, LadderResult, LeakEntry, ProbeFingerprint, ProgressStream, ReportData,
+    VerifyAttempt, DEFAULT_PROBE_TIMEOUT_SECS, STABILIZATION_MILLIS,
 };
 pub use recipes::{local_recipes_dir, recipe_listings, RecipeListing};
 pub use tray::{

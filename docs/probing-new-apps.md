@@ -53,7 +53,8 @@ host's real `$HOME` / `%APPDATA%` untouched.
    under `<config_dir>/separately/recipes/<id>.yaml` (override with
    `SEPARATELY_RECIPES_DIR`) and are picked up by `add`, `run`, `plan`,
    `list-recipes`, and `doctor`. Invalid local recipes fail closed with exit
-   `12 INVALID_INPUT`.
+   `12 INVALID_INPUT`. An existing output is never overwritten. Choose a new
+   filename for a fresh draft, then review it before replacing your recipe.
 
 4. **Capture a structured report and diagnostics.**
 
@@ -67,6 +68,11 @@ host's real `$HOME` / `%APPDATA%` untouched.
    failure (OS version, binary path and SHA-256 prefix, fingerprint, every
    candidate attempt with duration, exit verdict, `leaked_paths`, `os_checks`,
    `warnings`, emitted YAML when passed, and a remediation hint when failed).
+   Recipe and report outputs must be different new files. The probe checks
+   for existing files before running the app, and publication still refuses a
+   destination claimed during the probe. Output is published atomically on
+   filesystems that support same-directory hard links; otherwise choose a
+   different output directory.
    File contents are never serialized, the host home prefix is redacted to
    `<HOME>`, and environment values whose names match `TOKEN`, `KEY`, `SECRET`,
    or `PASS` are scrubbed. `--progress-json` streams newline-delimited JSON
