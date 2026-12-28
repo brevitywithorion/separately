@@ -440,7 +440,8 @@ fn checked_profile_proxy_wins_in_actual_launch_and_sandbox_plan() {
             .output()
             .unwrap()
     };
-    const SELECTED: &str = "http://127.0.0.1:3128";
+    const SELECTED: &str = "http://synthetic-proxy-user:fixture%40password@127.0.0.1:3128";
+    const PREVIEW: &str = "http://<redacted>@127.0.0.1:3128";
     for (name, proxy) in [("proxied", Some(SELECTED)), ("plain", None)] {
         let mut args = vec!["add", "proxy-editor", name];
         if let Some(proxy) = proxy {
@@ -487,11 +488,40 @@ fn checked_profile_proxy_wins_in_actual_launch_and_sandbox_plan() {
         let json = String::from_utf8(plan.stdout).unwrap();
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert!(
-                json.contains(&format!(r#""--setenv","{name}","{SELECTED}""#)),
-                "the selected proxy must reach bubblewrap's inner environment: {json}"
+                json.contains(&format!(r#"["{name}","{PREVIEW}"]"#)),
+                "sandbox preview must show the effective endpoint without credentials"
+            );
+            assert!(
+                !json.contains(&format!(r#""--setenv","{name}","#)),
+                "proxy belongs in the sandbox process environment, not its arguments"
             );
         }
         assert!(!json.contains("recipe.test"), "{json}");
+        assert!(
+            !json.contains("fixture%40password"),
+            "sandbox preview leaked a credential"
+        );
+
+        // Use the installed bwrap in a minimal read-only child namespace.
+        // The production profile's stronger mounts are checked elsewhere.
+        let inherited = Command::new("bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "/bin/sh",
+                "-c",
+                "test -n \"$HTTP_PROXY\" && test \"$HTTP_PROXY\" = \"$EXPECTED_PROXY\"",
+            ])
+            .env("HTTP_PROXY", SELECTED)
+            .env("EXPECTED_PROXY", SELECTED)
+            .status()
+            .unwrap();
+        assert!(
+            inherited.success(),
+            "bwrap must inherit the command environment"
+        );
     } else {
         assert!(std::env::var_os("CI").is_none(), "Linux CI requires bwrap");
     }

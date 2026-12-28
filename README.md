@@ -54,7 +54,11 @@ Profiles live under the OS data dir (`$XDG_DATA_HOME/separately`, `%APPDATA%\sep
 With `add --proxy <url>`, the profile's HTTP(S) proxy overrides recipe and
 inherited HTTP(S) proxy variables for that launch, including inside the Linux
 sandbox. `NO_PROXY` exceptions stay in place. This is a preference for apps
-that honor proxy variables, not network enforcement.
+that honor proxy variables, not network enforcement. Previews show the
+endpoint without authentication details, and Linux sandbox launches pass the
+proxy in the child environment rather than its arguments. An authenticated
+proxy URL is still saved in the local profile catalog; the catalog is not a
+credential vault.
 
 A `--sandbox` preview does not create a profile or its sandbox home. It names `bwrap` as the launch program, with the app after `--`. Only a real Separately launch prepares that home. For each sandboxed session, Separately creates a fresh private D-Bus proxy socket outside the profile and stops the proxy when the launcher exits. Old profile socket files and other existing entries are left alone and do not block reopening.
 

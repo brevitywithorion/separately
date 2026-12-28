@@ -68,6 +68,47 @@ fn wrapper_refresh_is_unsupported_on_windows_and_does_not_create_a_store() {
 }
 
 #[test]
+fn plan_outputs_hide_authenticated_proxy_secrets() {
+    let h = home("private-proxy-preview");
+    let proxy = "http://test-proxy-user:masked%40value@127.0.0.1:39115/?token=fixture-query";
+    let secret_fragments = ["test-proxy-user", "masked%40value", "fixture-query"];
+    let create = call(&h, &["add", "cursor", "work", "--proxy", proxy]);
+    assert_eq!(code(&create), 0, "{}", stderr(&create));
+    for args in [
+        vec!["plan", "cursor", "work"],
+        vec!["plan", "cursor", "work", "--json"],
+        vec!["run", "cursor", "work", "--dry-run"],
+        vec!["run", "cursor", "work", "--dry-run", "--json"],
+    ] {
+        let result = call(&h, &args);
+        assert_eq!(code(&result), 0, "{}", stderr(&result));
+        let preview = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            preview.contains("127.0.0.1:39115"),
+            "keep the endpoint useful"
+        );
+        for secret in secret_fragments {
+            assert!(
+                !preview.contains(secret),
+                "preview printed a credential or token"
+            );
+        }
+    }
+    let invalid_proxy = call(
+        &h,
+        &[
+            "add",
+            "cursor",
+            "invalid",
+            "--proxy",
+            "ftp://user:fixture-bad-password@127.0.0.1",
+        ],
+    );
+    assert_eq!(code(&invalid_proxy), 12);
+    assert!(!stderr(&invalid_proxy).contains("fixture-bad-password"));
+}
+
+#[test]
 fn malformed_profile_edits_leave_catalog_and_data_unchanged() {
     let h = home("data-edit-options");
     assert_eq!(code(&call(&h, &["add", "cursor", "work"])), 0);

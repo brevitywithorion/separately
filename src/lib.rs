@@ -16,6 +16,7 @@ mod probe;
 mod profile_create;
 mod profile_purge;
 mod profile_template;
+mod proxy;
 mod recipes;
 mod runtime_marker;
 mod tray;
@@ -1373,7 +1374,7 @@ fn add_profile_with(
             return Err(invalid(
                 "proxy",
                 0,
-                format!("'{url}' must be an http://, https:// or socks5:// URL"),
+                "expected an http://, https:// or socks5:// URL",
             ));
         }
     }
@@ -1765,8 +1766,23 @@ fn build_launch_command(
                 }
             }
         }
-        let (bargs, _dbus_source) =
-            platform::bwrap_plan(recipe, &dir, &home, &exe, args, extra_binds, env.clone());
+        // Bubblewrap inherits the command environment (we do not use
+        // --clearenv). Keep potentially authenticated proxy URLs out of
+        // its argument vector; launch_profile still supplies the raw env.
+        let sandbox_args_env = env
+            .iter()
+            .filter(|(key, _)| !proxy::is_endpoint_variable(key))
+            .cloned()
+            .collect();
+        let (bargs, _dbus_source) = platform::bwrap_plan(
+            recipe,
+            &dir,
+            &home,
+            &exe,
+            args,
+            extra_binds,
+            sandbox_args_env,
+        );
         return Ok(PreparedCommand {
             spec: CommandSpec {
                 program: "bwrap".into(),
@@ -2189,8 +2205,8 @@ fn peek_entry(base: &Path, app: &str, profile: &str) -> Option<Entry> {
         .cloned()
 }
 
-/// The launch plan plus the profile's stored environment: a per-profile
-/// proxy overrides HTTP(S) proxy aliases in the effective environment.
+/// User-visible launch plan. Proxy endpoints are useful for diagnostics;
+/// authentication details are not. The actual launch keeps the raw env.
 pub fn plan_spec(
     recipe: &Recipe,
     base: &Path,
@@ -2198,7 +2214,13 @@ pub fn plan_spec(
     sandbox: bool,
     binary_path: Option<&Path>,
 ) -> Result<CommandSpec, Failure> {
-    plan_launch_spec(recipe, base, profile, sandbox, binary_path).map(|prepared| prepared.spec)
+    let mut spec = plan_launch_spec(recipe, base, profile, sandbox, binary_path)?.spec;
+    for (key, value) in &mut spec.env {
+        if proxy::is_endpoint_variable(key) {
+            *value = proxy::display_endpoint(value);
+        }
+    }
+    Ok(spec)
 }
 
 fn plan_launch_spec(

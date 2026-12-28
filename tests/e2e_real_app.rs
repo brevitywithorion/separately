@@ -1388,13 +1388,13 @@ fn official_vscode_probe_verify_passes_without_leaks() {
         "VS Code executable does not exist: {}",
         installed_binary.display()
     );
+    let base = TempTree::new();
     let report_path = std::env::var_os("SEPARATELY_E2E_PROBE_REPORT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("probe-vscode.json"));
+        .unwrap_or_else(|| base.path().join("probe-vscode-e2e-replay.json"));
     if let Some(parent) = report_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).expect("create probe report directory");
     }
-    let base = TempTree::new();
     let xdg = base.path().join("xdg");
     let apps = base.path().join("apps");
     fs::create_dir_all(&xdg).expect("create XDG data directory");
