@@ -61,6 +61,31 @@ fn usage_without_args_exits_2() {
     assert!(stderr(&out).contains("USAGE"));
 }
 
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn help_flags_print_usage_on_stdout_and_exit_0() {
+    let h = home("help");
+    for flag in ["--help", "-h"] {
+        let out = call(&h, &[flag]);
+        assert_eq!(code(&out), 0, "{flag}");
+        assert!(stdout(&out).contains("USAGE"), "{flag}");
+        assert!(stdout(&out).contains("separately list"), "{flag}");
+        assert!(out.stderr.is_empty(), "{flag}: stderr should be empty");
+    }
+}
+
+#[test]
+fn unknown_command_still_prints_usage_on_stderr_and_exits_2() {
+    let h = home("unknown");
+    let out = call(&h, &["not-a-command"]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("USAGE"));
+    assert!(out.stdout.is_empty());
+}
+
 #[test]
 fn list_exits_0() {
     let h = home("list");
