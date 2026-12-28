@@ -185,16 +185,46 @@ pub(crate) fn lend_desktop_worker_lease(
     Ok(file)
 }
 
-fn stat_group(bytes: &[u8]) -> Option<(i32, bool)> {
+fn proc_stat_fields(bytes: &[u8]) -> Option<std::str::SplitWhitespace<'_>> {
     // The process name can contain spaces, parentheses, and non-UTF-8 bytes.
     // Only parse the ASCII fields after its final closing parenthesis.
     let close = bytes.iter().rposition(|byte| *byte == b')')?;
-    let fields = &bytes[close + 1..];
-    let mut fields = std::str::from_utf8(fields).ok()?.split_whitespace();
+    Some(
+        std::str::from_utf8(&bytes[close + 1..])
+            .ok()?
+            .split_whitespace(),
+    )
+}
+
+fn state_is_live(state: &str) -> bool {
+    !matches!(state, "Z" | "X" | "x")
+}
+
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
+    let entry = PathBuf::from(format!("/proc/{pid}"));
+    if let Some(alive) = fs::read(entry.join("stat"))
+        .ok()
+        .and_then(|bytes| proc_stat_fields(&bytes)?.next().map(state_is_live))
+    {
+        return alive;
+    }
+    // Failure to inspect a state is not proof of death. Treat permission
+    // errors and a missing proc mount as unknown/live instead of clearing the
+    // marker. Only a missing PID in a mounted proc is an ordinary exit.
+    match entry.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Path::new("/proc/self/stat").symlink_metadata().is_err()
+        }
+        _ => true,
+    }
+}
+
+fn stat_group(bytes: &[u8]) -> Option<(i32, bool)> {
+    let mut fields = proc_stat_fields(bytes)?;
     let state = fields.next()?;
     let _parent = fields.next()?;
     let group = fields.next()?.parse().ok()?;
-    Some((group, !matches!(state, "Z" | "X" | "x")))
+    Some((group, state_is_live(state)))
 }
 
 fn group_exists(group: i32) -> bool {
@@ -262,6 +292,16 @@ pub(crate) fn wait_for_desktop_group(leader: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_or_blocked_processes_still_own_their_resources() {
+        for state in ["R", "S", "D", "T", "t", "I", "unknown"] {
+            assert!(state_is_live(state), "state {state} must remain protected");
+        }
+        for state in ["Z", "X", "x"] {
+            assert!(!state_is_live(state), "state {state} has already exited");
+        }
+    }
 
     #[test]
     fn proc_group_parser_handles_complex_process_names_and_ignores_zombies() {

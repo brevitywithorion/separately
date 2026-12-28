@@ -1191,15 +1191,20 @@ fn parse_pids(text: &str) -> Vec<u32> {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
-        Path::new(&format!("/proc/{pid}")).exists()
-    } else if cfg!(target_os = "windows") {
+    #[cfg(target_os = "linux")]
+    {
+        platform::pid_is_alive(pid)
+    }
+    #[cfg(target_os = "windows")]
+    {
         Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
             .unwrap_or(false)
-    } else {
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
         Command::new("kill")
             .args(["-0", &pid.to_string()])
             .status()

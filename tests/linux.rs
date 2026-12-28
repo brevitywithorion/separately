@@ -386,10 +386,21 @@ exit 0
             );
         }
     };
+    let controller_stat = PathBuf::from(format!("/proc/{}/stat", running.id()));
+    let controller_is_zombie = || {
+        fs::read_to_string(&controller_stat)
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .map(|(_, fields)| fields.starts_with("Z "))
+            })
+            .unwrap_or(false)
+    };
     if crash_controller {
         running.kill().unwrap();
-        assert!(!running.wait().unwrap().success());
-        assert!(locked_pids(&store, "cursor", "work").is_empty());
+        // Do not call wait/try_wait until after recovery. The kernel still
+        // exposes this PID, but the controller can no longer hold resources.
+        await_event(&controller_is_zombie);
         assert_eq!(running_profiles(&store, "cursor"), ["work"]);
         assert_menu(true);
         let oauth = oauth_run_warning(&store, &find_recipe("cursor").unwrap(), "second")
@@ -432,35 +443,39 @@ exit 0
     let retained = data.exists();
     fs::write(&release, b"finish").unwrap();
     let until_done = Instant::now() + Duration::from_secs(8);
-    let status = loop {
-        if let Some(status) = running.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= until_done {
-            let _ = running.kill();
-            let _ = running.wait();
-            panic!("desktop profile guard did not release after worker exit");
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    };
+    if !crash_controller {
+        let status = loop {
+            if let Some(status) = running.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= until_done {
+                let _ = running.kill();
+                let _ = running.wait();
+                panic!("desktop profile guard did not release after worker exit");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(status.success());
+    }
     assert_eq!(purge.status.code(), Some(30),
         "purge must keep the profile locked while the ordinary worker is alive; retained={retained}; {purge:?}");
-    assert_eq!(status.success(), !crash_controller);
     assert!(retained);
     // The crash case has no controller to wait on. Observe the worker's
     // final write, then allow the OS to close its inherited lease.
     let finished = data.join("finished");
     await_event(&|| fs::read_to_string(&finished).is_ok_and(|text| text == "worker finished"));
     if crash_controller {
-        await_event(&|| running_profiles(&store, "cursor").is_empty());
+        let worker_lease = store.join("lifecycle-locks/cursor/.work.desktop-worker");
+        await_event(&|| fs::File::open(&worker_lease).is_ok_and(|lease| lease.try_lock().is_ok()));
+        let reopened = invoker(&["run", "cursor", "work"]).output().unwrap();
+        assert!(reopened.status.success(), "{reopened:?}");
+        assert_eq!(fs::read(&finished).unwrap(), b"worker finished");
+        assert!(locked_pids(&store, "cursor", "work").is_empty());
+        assert!(running_profiles(&store, "cursor").is_empty());
         assert_menu(false);
         let oauth = oauth_run_warning(&store, &find_recipe("cursor").unwrap(), "second")
             .expect("first login warning");
         assert!(!oauth.contains("profile is running: work"), "{oauth}");
-        let reopened = invoker(&["run", "cursor", "work"]).output().unwrap();
-        assert!(reopened.status.success(), "{reopened:?}");
-        assert_eq!(fs::read(&finished).unwrap(), b"worker finished");
-        assert_menu(false);
     }
     let after = loop {
         let outcome = invoker(&["remove", "cursor", "work", "--purge"])
@@ -473,6 +488,13 @@ exit 0
     };
     assert!(after.status.success(), "{after:?}");
     assert!(!data.exists());
+    if crash_controller {
+        assert!(
+            controller_is_zombie(),
+            "must recover before the original PID is reaped"
+        );
+    }
+    assert_eq!(running.wait().unwrap().success(), !crash_controller);
 }
 
 #[test]
