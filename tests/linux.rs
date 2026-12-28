@@ -167,11 +167,24 @@ fn run_copied_binary(
 
 #[test]
 fn desktop_profile_stays_locked_after_its_launcher_exits() {
+    check_desktop_handoff_lease(false);
+}
+
+#[test]
+fn desktop_worker_keeps_profile_locked_if_separately_crashes() {
+    check_desktop_handoff_lease(true);
+}
+
+fn check_desktop_handoff_lease(crash_controller: bool) {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let lab = tmp("launcher-handoff-lease");
+    let lab = tmp(if crash_controller {
+        "launcher-crash-lease"
+    } else {
+        "launcher-handoff-lease"
+    });
     let store = lab.join("store");
     let recipes = lab.join("recipes");
     let vendor = lab.join("editor-launcher");
@@ -243,13 +256,38 @@ exit 0
     let pid = fs::read_to_string(&leader).unwrap();
     await_event(&|| !Path::new("/proc").join(pid.as_str()).exists());
     std::thread::sleep(Duration::from_millis(100));
-    let duplicate = invoker(&["run", "handoff-editor", "work"])
+    if crash_controller {
+        running.kill().unwrap();
+        assert!(!running.wait().unwrap().success());
+    }
+    let refused = invoker(&["remove", "handoff-editor", "work", "--purge"])
         .output()
         .unwrap();
     assert_eq!(
-        duplicate.status.code(),
+        refused.status.code(),
         Some(30),
-        "duplicate launch: {duplicate:?}"
+        "purge while worker runs: {refused:?}"
+    );
+    let mut duplicate = invoker(&["run", "handoff-editor", "work"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let duplicate_status = loop {
+        if let Some(status) = duplicate.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = duplicate.kill();
+            let _ = duplicate.wait();
+            panic!("duplicate launch started instead of rejecting the active worker");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(
+        duplicate_status.code(),
+        Some(30),
+        "duplicate launch: {duplicate_status}"
     );
     let purge = invoker(&["remove", "handoff-editor", "work", "--purge"])
         .output()
@@ -271,14 +309,21 @@ exit 0
     };
     assert_eq!(purge.status.code(), Some(30),
         "purge must keep the profile locked while the ordinary worker is alive; retained={retained}; {purge:?}");
-    assert!(status.success() && retained);
-    assert_eq!(
-        fs::read_to_string(data.join("finished")).unwrap(),
-        "worker finished"
-    );
-    let after = invoker(&["remove", "handoff-editor", "work", "--purge"])
-        .output()
-        .unwrap();
+    assert_eq!(status.success(), !crash_controller);
+    assert!(retained);
+    // The crash case has no controller to wait on. Observe the worker's
+    // final write, then allow the OS to close its inherited lease.
+    let finished = data.join("finished");
+    await_event(&|| fs::read_to_string(&finished).is_ok_and(|text| text == "worker finished"));
+    let after = loop {
+        let outcome = invoker(&["remove", "handoff-editor", "work", "--purge"])
+            .output()
+            .unwrap();
+        if outcome.status.code() != Some(30) || Instant::now() >= until_done {
+            break outcome;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
     assert!(after.status.success(), "{after:?}");
     assert!(!data.exists());
 }

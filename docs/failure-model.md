@@ -103,8 +103,11 @@ Since SEP-001/SEP-002/SEP-003:
   stays locked while its launched process group still has a live member,
   even if the original executable hands off and exits. An orphan zombie
   does not hold the profile open. This does not track an app that starts a
-  new session or leaves its process group, and it does not change terminal
-  job control or bubblewrap's own lifecycle.
+  new session or leaves its process group. A separate read-only worker lease
+  survives a Separately crash when the app or one of its workers keeps the
+  inherited descriptor. It is released by the kernel when the last copy is
+  closed. Apps that discard inherited descriptors cannot be tracked this way
+  after a controller crash. Terminal job control and bubblewrap are unchanged.
 - Store and profile leases explicitly unlock when their owning operation ends, after removing its compatibility marker. This prevents a fork’s inherited descriptor from needlessly extending an already finished operation, without releasing a live profile or taking over another owner’s lock.
 - `unlink` operates only on recorded shared paths. It refuses unregistered or replaced files and redirected parent folders (exit `21`), holds the profile lifecycle lock (`30` if running), and checks the whole requested set before changing any entry. `--copy` stages a private regular-file copy and keeps the shared original intact. A normal apply or catalog write failure restores the original links; an unrecoverable rollback or a process interruption may leave a `.separately-unlink-*` directory beside the file. The CLI never recursively removes those staging directories.
 - `remove --purge` anchors the selected store, examines each managed directory without following symbolic links or Windows reparse points, and refuses redirects, cross-volume paths, or changed identities with exit `21`. A live profile still returns `30`. The directory it actually moves to a private quarantine must match the verified profile before any recursive removal. If removal is interrupted or fails after quarantine, any remaining files stay at the reported location rather than being silently re-registered as a complete profile. `remove` without `--purge` can still drop the catalog entry for a redirected profile without touching the redirected files or using their launcher receipts.

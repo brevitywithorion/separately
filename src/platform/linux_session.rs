@@ -1,7 +1,10 @@
-use crate::Failure;
+use crate::{config_unlink, Failure};
 use std::fs;
 use std::io::{self, IsTerminal};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -25,6 +28,119 @@ pub(crate) fn prepare_desktop_group(cmd: &mut Command, sandbox: bool) -> Result<
     }
     cmd.process_group(0);
     Ok(true)
+}
+
+fn worker_lease_path(base: &Path, app: &str, profile: &str) -> PathBuf {
+    base.join("lifecycle-locks")
+        .join(app)
+        .join(format!(".{profile}.desktop-worker"))
+}
+
+fn lease_error(error: io::Error) -> Failure {
+    Failure::PartialSetupRolledBack {
+        step: "desktop worker lease".into(),
+        source: error.to_string(),
+    }
+}
+
+fn open_worker_lease(base: &Path, path: &Path, create: bool) -> Result<Option<fs::File>, Failure> {
+    match config_unlink::inspect(base, path)? {
+        Some(meta) if !meta.is_file() || config_unlink::redirected(&meta) => {
+            return Err(config_unlink::refuse(
+                path,
+                "desktop worker lease is not a regular file",
+            ));
+        }
+        Some(_) => (),
+        None if !create => return Ok(None),
+        None => {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(lease_error(error)),
+            }
+        }
+    }
+    // Worker processes receive read-only access to a dedicated file, never
+    // the controller's main profile lease or catalog.
+    const O_NOFOLLOW: i32 = 0x20000;
+    const O_NONBLOCK: i32 = 0x800;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(lease_error)?;
+    let meta = file.metadata().map_err(lease_error)?;
+    if !meta.is_file() {
+        return Err(config_unlink::refuse(
+            path,
+            "desktop worker lease changed while opening",
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// Checked while the caller already holds the controller's profile lease.
+pub(crate) fn desktop_worker_running(
+    base: &Path,
+    app: &str,
+    profile: &str,
+) -> Result<bool, Failure> {
+    let path = worker_lease_path(base, app, profile);
+    let Some(file) = open_worker_lease(base, &path, false)? else {
+        return Ok(false);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(lease_error(error)),
+    }
+}
+
+pub(crate) fn lend_desktop_worker_lease(
+    cmd: &mut Command,
+    base: &Path,
+    app: &str,
+    profile: &str,
+) -> Result<fs::File, Failure> {
+    let path = worker_lease_path(base, app, profile);
+    let file = open_worker_lease(base, &path, true)?
+        .ok_or_else(|| config_unlink::refuse(&path, "desktop worker lease was not created"))?;
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => Failure::ProfileLocked {
+            profile: crate::profile_dir(base, app, profile),
+            pids: vec![],
+        },
+        fs::TryLockError::Error(error) => lease_error(error),
+    })?;
+    let fd = file.as_raw_fd();
+
+    // SAFETY: the caller keeps this File open through spawn. The child uses
+    // only async-signal-safe fcntl on its own descriptor table and does not
+    // change the parent's close-on-exec flag or any other descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            unsafe extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_GETFD: i32 = 1;
+            const F_SETFD: i32 = 2;
+            const FD_CLOEXEC: i32 = 1;
+            let flags = fcntl(fd, F_GETFD);
+            if flags < 0 || fcntl(fd, F_SETFD, flags & !FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // Do not explicitly unlock this file: flock is shared by the inherited
+    // open description and must survive when only the worker still holds it.
+    Ok(file)
 }
 
 fn stat_group(bytes: &[u8]) -> Option<(i32, bool)> {

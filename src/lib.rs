@@ -1233,7 +1233,17 @@ fn profile_lifecycle_lock(
         .open(parent.join(profile))
         .map_err(lock_error)?;
     match file.try_lock() {
-        Ok(()) => Ok(ExclusiveLease::from_locked(file)),
+        Ok(()) => {
+            let lease = ExclusiveLease::from_locked(file);
+            #[cfg(target_os = "linux")]
+            if platform::desktop_worker_running(base, app, profile)? {
+                return Err(Failure::ProfileLocked {
+                    profile: profile_path,
+                    pids: locked_pids(base, app, profile),
+                });
+            }
+            Ok(lease)
+        }
         Err(fs::TryLockError::WouldBlock) => Err(Failure::ProfileLocked {
             profile: profile_path,
             pids: locked_pids(base, app, profile),
@@ -2429,6 +2439,14 @@ pub fn launch_profile(
     }
     #[cfg(target_os = "linux")]
     let track_desktop_group = platform::prepare_desktop_group(&mut cmd, opts.sandbox)?;
+    #[cfg(target_os = "linux")]
+    let _worker_lease = if track_desktop_group {
+        Some(platform::lend_desktop_worker_lease(
+            &mut cmd, base, recipe_id, profile,
+        )?)
+    } else {
+        None
+    };
     let mut child = cmd.spawn().map_err(|e| Failure::EnvUnsupported {
         missing: format!("could not launch {}: {e}", exe.display()),
         fix: "check that the file is executable for this user".into(),
