@@ -2427,11 +2427,15 @@ pub fn launch_profile(
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    #[cfg(target_os = "linux")]
+    let track_desktop_group = platform::prepare_desktop_group(&mut cmd, opts.sandbox)?;
     let mut child = cmd.spawn().map_err(|e| Failure::EnvUnsupported {
         missing: format!("could not launch {}: {e}", exe.display()),
         fix: "check that the file is executable for this user".into(),
     })?;
     let _ = job.assign(child.id());
+    #[cfg(target_os = "linux")]
+    let leader = child.id();
     #[cfg(target_os = "windows")]
     let stamping = recipe.window_stamp || opts.stamp_windows;
     #[cfg(target_os = "windows")]
@@ -2449,6 +2453,10 @@ pub fn launch_profile(
     // The window's icon handle must outlive the app: stop the watcher
     // (and destroy the HICON) only once the job is empty.
     job.wait_empty();
+    #[cfg(target_os = "linux")]
+    if track_desktop_group {
+        platform::wait_for_desktop_group(leader);
+    }
     #[cfg(target_os = "windows")]
     if let Some(watch) = window_watch {
         watch.stop();

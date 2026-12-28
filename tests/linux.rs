@@ -166,6 +166,124 @@ fn run_copied_binary(
 }
 
 #[test]
+fn desktop_profile_stays_locked_after_its_launcher_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let lab = tmp("launcher-handoff-lease");
+    let store = lab.join("store");
+    let recipes = lab.join("recipes");
+    let vendor = lab.join("editor-launcher");
+    let leader = lab.join("leader-pid");
+    let ready = lab.join("worker-ready");
+    let release = lab.join("release-worker");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"stop fixture");
+        }
+    }
+    let _cleanup = ReleaseOnDrop(release.clone());
+    fs::create_dir(&recipes).unwrap();
+    fs::write(
+        &vendor,
+        r#"#!/bin/sh
+printf '%s' "$$" > "$FIXTURE_LEADER"
+(
+    printf 'ready' > "$FIXTURE_READY"
+    while [ ! -e "$FIXTURE_RELEASE" ]; do /bin/sleep 0.02; done
+    printf 'worker finished' > "$PRIVATE_DATA/finished"
+) </dev/null >/dev/null 2>&1 &
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        recipes.join("handoff-editor.yaml"),
+        format!(
+        "schema: 1\nid: handoff-editor\nname: Handoff Editor\nstatus: untested\noauth_mode: none\n\
+         detect:\n  linux: [{}]\nexecutables:\n  linux: [{}]\n\
+         env:\n  PRIVATE_DATA: \"{{profile_dir}}\"\n\
+         verification:\n  tier: untested\n  verified_os: []\n  last_verified: null\n",
+        vendor.display(), vendor.display()
+    ),
+    )
+    .unwrap();
+    let invoker = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_separately"));
+        cmd.args(args)
+            .env("SEPARATELY_HOME", &store)
+            .env("SEPARATELY_RECIPES_DIR", &recipes)
+            .env("XDG_DATA_HOME", lab.join("menu"))
+            .env("FIXTURE_LEADER", &leader)
+            .env("FIXTURE_READY", &ready)
+            .env("FIXTURE_RELEASE", &release)
+            .stdin(Stdio::null());
+        cmd
+    };
+    let added = invoker(&["add", "handoff-editor", "work"])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+    let mut running = invoker(&["run", "handoff-editor", "work"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    let await_event = |f: &dyn Fn() -> bool| {
+        while !f() {
+            assert!(Instant::now() < until, "timed out in handoff fixture");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    await_event(&|| ready.exists());
+    let pid = fs::read_to_string(&leader).unwrap();
+    await_event(&|| !Path::new("/proc").join(pid.as_str()).exists());
+    std::thread::sleep(Duration::from_millis(100));
+    let duplicate = invoker(&["run", "handoff-editor", "work"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        duplicate.status.code(),
+        Some(30),
+        "duplicate launch: {duplicate:?}"
+    );
+    let purge = invoker(&["remove", "handoff-editor", "work", "--purge"])
+        .output()
+        .unwrap();
+    let data = store.join("profiles/handoff-editor/work/data");
+    let retained = data.exists();
+    fs::write(&release, b"finish").unwrap();
+    let until_done = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = running.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until_done {
+            let _ = running.kill();
+            let _ = running.wait();
+            panic!("desktop profile guard did not release after worker exit");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(purge.status.code(), Some(30),
+        "purge must keep the profile locked while the ordinary worker is alive; retained={retained}; {purge:?}");
+    assert!(status.success() && retained);
+    assert_eq!(
+        fs::read_to_string(data.join("finished")).unwrap(),
+        "worker finished"
+    );
+    let after = invoker(&["remove", "handoff-editor", "work", "--purge"])
+        .output()
+        .unwrap();
+    assert!(after.status.success(), "{after:?}");
+    assert!(!data.exists());
+}
+
+#[test]
 fn profile_reopens_after_a_stale_non_executable_installation() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 

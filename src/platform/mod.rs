@@ -7,6 +7,8 @@ use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_session;
+#[cfg(target_os = "linux")]
 mod linux_tray;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -118,6 +120,8 @@ pub fn bwrap_plan(
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{find_executable_on_path, start_private_dbus_proxy, verified_bwrap};
+#[cfg(target_os = "linux")]
+pub(crate) use linux_session::{prepare_desktop_group, wait_for_desktop_group};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn verified_bwrap() -> Result<PathBuf, Failure> {
