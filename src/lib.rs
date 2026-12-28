@@ -10,6 +10,7 @@ mod store_lock;
 use store_lock::{ExclusiveLease, StoreLock};
 
 mod badge;
+mod catalog;
 mod docs;
 mod platform;
 mod probe;
@@ -1115,46 +1116,9 @@ fn store_path(base: &Path) -> PathBuf {
     base.join("profiles.json")
 }
 
-fn backup_path(base: &Path) -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut candidate = base.join(format!("profiles.json.corrupt.{secs}.bak"));
-    let mut n = 1;
-    while candidate.exists() {
-        candidate = base.join(format!("profiles.json.corrupt.{secs}.{n}.bak"));
-        n += 1;
-    }
-    candidate
-}
-
-fn corrupt(base: &Path, why: &str) -> Failure {
-    let path = store_path(base);
-    let backup = backup_path(base);
-    let _ = fs::rename(&path, &backup);
-    Failure::StoreCorrupt {
-        path,
-        backup,
-        why: why.to_string(),
-    }
-}
-
-/// Loads profiles.json. A corrupt store is moved aside to
-/// profiles.json.corrupt.<epoch>.bak and reported; it is never overwritten.
-fn read_store_snapshot(base: &Path) -> Result<BTreeMap<(String, String), Entry>, String> {
-    let path = store_path(base);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-    let value = parse_json_text(&text)?;
-    store_from_json(value)
-}
-
+/// Reads profile entries and recovers proven corrupt files under the writer lease.
 pub fn load_store(base: &Path) -> Result<BTreeMap<(String, String), Entry>, Failure> {
-    read_store_snapshot(base).map_err(|why| corrupt(base, &why))
+    catalog::load(base)
 }
 
 /// Atomically writes profiles.json: a temp file in the same directory, then
@@ -1164,6 +1128,8 @@ pub fn save_store(base: &Path, entries: &BTreeMap<(String, String), Entry>) -> R
         step: "store".into(),
         source: e.to_string(),
     })?;
+    let path = store_path(base);
+    catalog::verify_regular_or_missing(&path)?;
     let tmp =
         store_lock::stage_file(base, "profiles", store_json(entries).as_bytes()).map_err(|e| {
             Failure::PartialSetupRolledBack {
@@ -1171,7 +1137,11 @@ pub fn save_store(base: &Path, entries: &BTreeMap<(String, String), Entry>) -> R
                 source: e.to_string(),
             }
         })?;
-    if let Err(e) = fs::rename(&tmp, store_path(base)) {
+    if let Err(failure) = catalog::verify_regular_or_missing(&path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(failure);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(Failure::PartialSetupRolledBack {
             step: "store".into(),
@@ -1401,7 +1371,7 @@ fn add_profile_with(
     };
     // Avoid doing native launcher work for an already registered profile.
     // This snapshot is read-only: only the leased path may back up corruption.
-    let before = match read_store_snapshot(&base) {
+    let before = match catalog::snapshot(&base) {
         Ok(snapshot) => snapshot,
         Err(_) => {
             let lease = StoreLock::acquire(&base)?;
@@ -1411,7 +1381,7 @@ fn add_profile_with(
                     "profile store changed during setup",
                 ));
             }
-            load_store(&base)?
+            catalog::load_locked(&lease)?
         }
     };
     if before.contains_key(&key) {
@@ -1445,7 +1415,7 @@ fn add_profile_with(
         pending.verify()?;
         // Merge into the current catalog, not the snapshot taken before the
         // launcher installed. Independent profiles may have committed since.
-        let mut entries = load_store(&base)?;
+        let mut entries = catalog::load_locked(&lease)?;
         if entries.contains_key(&key) {
             return Err(duplicate());
         }
@@ -1480,7 +1450,7 @@ pub fn remove_profile(base: &Path, app: &str, profile: &str, purge: bool) -> Res
     // A store selected by an alias is fine. Resolve it once using the actual
     // catalog lease, never by interpreting a redirected `profiles` as the root.
     let base = store.root();
-    let previous = load_store(base)?;
+    let previous = catalog::load_locked(&store)?;
     let key = (app.to_string(), profile.to_string());
     if !previous.contains_key(&key) {
         return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));
@@ -1946,8 +1916,10 @@ pub fn refresh_profile_launcher(base: &Path, app: &str, profile: &str) -> Result
     if !load_store(base)?.contains_key(&key) {
         return Err(missing());
     }
-    let _lock = StoreLock::acquire(base)?;
-    let _entry = load_store(base)?.remove(&key).ok_or_else(missing)?;
+    let lock = StoreLock::acquire(base)?;
+    let _entry = catalog::load_locked(&lock)?
+        .remove(&key)
+        .ok_or_else(missing)?;
     let recipe = find_recipe(app)?;
     if recipe.status == Status::Unsupported {
         return Err(Failure::AppUnsupported {
@@ -2034,15 +2006,7 @@ fn write_launcher_icons(dir: &Path, recipe: &Recipe, badge: Option<&str>) -> std
 }
 
 fn check_store(base: &Path) -> Result<usize, String> {
-    let path = store_path(base);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.to_string()),
-    };
-    let value = parse_json_text(&text)?;
-    let entries = store_from_json(value)?;
-    Ok(entries.len())
+    catalog::snapshot(base).map(|entries| entries.len())
 }
 
 pub struct SchemaFacts {
@@ -2197,9 +2161,7 @@ pub fn probe_env_doctor() -> Report {
 }
 
 fn peek_entry(base: &Path, app: &str, profile: &str) -> Option<Entry> {
-    let text = fs::read_to_string(store_path(base)).ok()?;
-    let value = parse_json_text(&text).ok()?;
-    let entries = store_from_json(value).ok()?;
+    let entries = catalog::snapshot(base).ok()?;
     entries
         .get(&(app.to_string(), profile.to_string()))
         .cloned()
@@ -2323,16 +2285,6 @@ pub fn oauth_guidance(recipe: &Recipe) -> String {
     }
 }
 
-fn store_snapshot(base: &Path) -> Result<BTreeMap<(String, String), Entry>, String> {
-    let text = match fs::read_to_string(store_path(base)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-    let value = parse_json_text(&text)?;
-    store_from_json(value)
-}
-
 pub fn oauth_acknowledged(base: &Path, app: &str, profile: &str) -> bool {
     peek_entry(base, app, profile)
         .map(|e| e.oauth_acknowledged)
@@ -2341,7 +2293,7 @@ pub fn oauth_acknowledged(base: &Path, app: &str, profile: &str) -> bool {
 
 pub fn running_profiles(base: &Path, app: &str) -> Vec<String> {
     let mut out = vec![];
-    let Ok(entries) = store_snapshot(base) else {
+    let Ok(entries) = catalog::snapshot(base) else {
         return out;
     };
     for (a, p) in entries.keys() {
@@ -2353,8 +2305,8 @@ pub fn running_profiles(base: &Path, app: &str) -> Vec<String> {
 }
 
 pub fn ack_oauth(base: &Path, app: &str, profile: &str) -> Result<(), Failure> {
-    let _lock = StoreLock::acquire(base)?;
-    let previous = load_store(base)?;
+    let lock = StoreLock::acquire(base)?;
+    let previous = catalog::load_locked(&lock)?;
     let key = (app.to_string(), profile.to_string());
     if !previous.contains_key(&key) {
         return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));
@@ -2648,8 +2600,8 @@ pub fn link_profile(
     opts: &LinkOptions,
 ) -> Result<(Vec<String>, bool), Failure> {
     let recipe = find_recipe(app)?;
-    let _lock = StoreLock::acquire(base)?;
-    let mut next = load_store(base)?;
+    let lock = StoreLock::acquire(base)?;
+    let mut next = catalog::load_locked(&lock)?;
     let key = (app.to_string(), profile.to_string());
     let entry = next
         .get(&key)
@@ -2748,8 +2700,8 @@ pub fn unlink_profile(
     names: &[String],
     copy: bool,
 ) -> Result<Vec<String>, Failure> {
-    let _lock = StoreLock::acquire(base)?;
-    let previous = load_store(base)?;
+    let lock = StoreLock::acquire(base)?;
+    let previous = catalog::load_locked(&lock)?;
     let key = (app.to_string(), profile.to_string());
     let Some(entry) = previous.get(&key) else {
         return Err(invalid("profile", 0, format!("no profile {app}/{profile}")));

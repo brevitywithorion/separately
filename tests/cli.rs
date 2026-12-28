@@ -436,6 +436,36 @@ fn failed_add_rolls_back_exits_31() {
 }
 
 #[test]
+fn catalog_recovery_never_moves_a_directory_or_its_contents() {
+    let h = home("catalog-is-a-directory");
+    let catalog = h.join("profiles.json");
+    std::fs::create_dir(&catalog).unwrap();
+    let owned = catalog.join("user-file.txt");
+    std::fs::write(&owned, b"keep this folder intact").unwrap();
+    for args in [
+        vec!["add", "cursor", "new"],
+        vec!["tray"],
+        vec!["diff", "cursor", "work"],
+    ] {
+        let result = call(&h, &args);
+        let bytes = std::fs::read(&owned).ok();
+        assert_eq!(
+            code(&result),
+            21,
+            "{args:?}: {}; original folder retained: {}",
+            stderr(&result),
+            bytes.is_some()
+        );
+        assert_eq!(
+            bytes.as_deref(),
+            Some(b"keep this folder intact".as_slice())
+        );
+        assert!(corrupt_backups(&h).is_empty());
+        assert!(!h.join("profiles/cursor/new").exists());
+    }
+}
+
+#[test]
 fn corrupt_store_is_reported_and_backed_up() {
     let h = home("corrupt");
     std::fs::write(h.join("profiles.json"), "{ not json").unwrap();
