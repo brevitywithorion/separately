@@ -12,6 +12,7 @@ use store_lock::{ExclusiveLease, StoreLock};
 mod badge;
 mod catalog;
 mod docs;
+mod drift;
 mod platform;
 mod probe;
 mod profile_create;
@@ -2774,75 +2775,56 @@ pub fn diff_profile(base: &Path, app: &str, profile: &str, json: bool) -> Result
         }
     }
     names.sort();
-    let mut rows: Vec<(String, &str, i64, String, String)> = vec![];
-    for name in &names {
-        let target = data.join(name);
-        let source = match entry.links.get(name) {
-            Some(s) => PathBuf::from(s),
-            None => source_root.join(name),
-        };
-        let mut delta = 0i64;
-        let mut hp = String::new();
-        let mut hs = String::new();
-        let class = match fs::symlink_metadata(&target) {
-            Err(_) => {
-                if source.exists() {
-                    "missing_in_profile"
-                } else {
-                    "missing_in_source"
+    let rows: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let inspected = match clean_rel(name) {
+                None => drift::Drift::skipped("unverified_path"),
+                Some(relative) => {
+                    let registered = entry.links.get(name).map(Path::new);
+                    let default_source = source_root.join(&relative);
+                    drift::inspect(
+                        base,
+                        &data.join(relative),
+                        registered.unwrap_or(&default_source),
+                        registered.is_some(),
+                    )
                 }
-            }
-            Ok(m) => {
-                if m.file_type().is_symlink() {
-                    match fs::read_link(&target) {
-                        Ok(d) if d.exists() => {
-                            hs = fs::read(&d).map(|b| sha256_hex(&b)).unwrap_or_default();
-                            "linked"
-                        }
-                        _ => "broken_link",
-                    }
-                } else if !source.exists() {
-                    "missing_in_source"
-                } else if config_unlink::same_regular_file(&target, &source) {
-                    "linked"
-                } else {
-                    let pb = fs::read(&target).unwrap_or_default();
-                    let sb = fs::read(&source).unwrap_or_default();
-                    hp = sha256_hex(&pb);
-                    hs = sha256_hex(&sb);
-                    delta = pb.len() as i64 - sb.len() as i64;
-                    if hp == hs {
-                        "identical"
-                    } else {
-                        "diverged"
-                    }
-                }
-            }
-        };
-        rows.push((name.clone(), class, delta, hp, hs));
-    }
+            };
+            (name, inspected)
+        })
+        .collect();
     if json {
         let items: Vec<String> = rows
             .iter()
-            .map(|(n, c, d, hp, hs)| {
+            .map(|(name, result)| {
+                let reason = result
+                    .reason
+                    .map(|reason| format!(",\"reason\":\"{reason}\""))
+                    .unwrap_or_default();
                 format!(
-                    "{{\"class\":\"{}\",\"name\":\"{}\",\"sha256_profile\":\"{}\",\"sha256_source\":\"{}\",\"size_delta\":{}}}",
-                    c,
-                    json_escape(n),
-                    hp,
-                    hs,
-                    d
+                    "{{\"class\":\"{}\",\"name\":\"{}\",\"sha256_profile\":\"{}\",\"sha256_source\":\"{}\",\"size_delta\":{}{reason}}}",
+                    result.class,
+                    json_escape(name),
+                    result.profile_hash,
+                    result.source_hash,
+                    result.size_delta
                 )
             })
             .collect();
         Ok(format!("{{\"entries\":[{}]}}\n", items.join(",")))
     } else {
         let mut out = String::new();
-        for (n, c, d, ..) in &rows {
-            if *c == "diverged" {
-                out.push_str(&format!("{n}: {c} ({d:+} bytes)\n"));
+        for (name, result) in &rows {
+            if let Some(reason) = result.reason {
+                out.push_str(&format!("{name}: {} ({reason})\n", result.class));
+            } else if result.class == "diverged" {
+                out.push_str(&format!(
+                    "{name}: diverged ({:+} bytes)\n",
+                    result.size_delta
+                ));
             } else {
-                out.push_str(&format!("{n}: {c}\n"));
+                out.push_str(&format!("{name}: {}\n", result.class));
             }
         }
         Ok(out)

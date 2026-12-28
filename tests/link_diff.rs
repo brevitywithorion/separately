@@ -129,6 +129,101 @@ fn diff_classifies_without_leaking_contents() {
 }
 
 #[test]
+fn drift_inspection_never_calls_directories_or_oversized_files_identical() {
+    let h = home("truthful-drift");
+    assert_eq!(code(&call(&h, &["add", "cursor", "work"])), 0);
+    let target = h.join("profiles/cursor/work/data");
+    let source = h.join("shared/cursor");
+    fs::create_dir_all(&source).unwrap();
+    for dir in [&target, &source] {
+        fs::create_dir(dir.join("extensions")).unwrap();
+        fs::File::create(dir.join("keybindings"))
+            .unwrap()
+            .set_len(9 * 1024 * 1024)
+            .unwrap();
+    }
+    fs::write(target.join("extensions/personal"), "custom extension").unwrap();
+    fs::write(source.join("extensions/shared"), "another extension").unwrap();
+
+    let text = call(&h, &["diff", "cursor", "work"]);
+    assert_eq!(code(&text), 0, "{}", String::from_utf8_lossy(&text.stderr));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("extensions: not_compared (directory)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("keybindings: not_compared (too_large)"),
+        "{text}"
+    );
+    let result = call(&h, &["diff", "cursor", "work", "--json"]);
+    assert_eq!(code(&result), 0);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"reason\":\"directory\""), "{json}");
+    assert!(json.contains("\"reason\":\"too_large\""), "{json}");
+    assert!(!json.contains("\"class\":\"identical\""), "{json}");
+    assert!(!json.contains("custom extension"));
+
+    fs::write(target.join("keybindings"), "regular file").unwrap();
+    fs::write(source.join("keybindings"), "regular file").unwrap();
+    let same = call(&h, &["diff", "cursor", "work"]);
+    assert!(String::from_utf8(same.stdout)
+        .unwrap()
+        .contains("keybindings: identical"));
+    fs::write(source.join("keybindings"), "different file bytes").unwrap();
+    let changed = call(&h, &["diff", "cursor", "work"]);
+    assert!(String::from_utf8(changed.stdout)
+        .unwrap()
+        .contains("keybindings: diverged"));
+}
+
+#[cfg(unix)]
+#[test]
+fn drift_inspection_does_not_certify_an_unregistered_or_retargeted_link() {
+    let h = home("drift-link-identity");
+    let source = home("drift-registered-source");
+    let other = h.join("unrelated.txt");
+    fs::write(&other, b"an unrelated ordinary file").unwrap();
+    fs::write(source.join("keybindings"), b"the selected source").unwrap();
+    assert_eq!(code(&call(&h, &["add", "cursor", "work"])), 0);
+    let target = h.join("profiles/cursor/work/data/keybindings");
+    std::os::unix::fs::symlink(&other, &target).unwrap();
+
+    let inspect = || {
+        let out = call(&h, &["diff", "cursor", "work", "--json"]);
+        assert_eq!(code(&out), 0);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let unrelated = inspect();
+    assert!(
+        unrelated.contains("\"reason\":\"unverified_link\""),
+        "{unrelated}"
+    );
+    assert!(!unrelated.contains("\"class\":\"linked\""));
+    fs::remove_file(&target).unwrap();
+    assert_eq!(
+        code(&link(
+            &h,
+            "work",
+            "keybindings",
+            source.to_str().unwrap(),
+            &[]
+        )),
+        0
+    );
+    assert!(inspect().contains("\"class\":\"linked\""));
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&other, &target).unwrap();
+    let retargeted = inspect();
+    assert!(
+        retargeted.contains("\"reason\":\"unverified_link\""),
+        "{retargeted}"
+    );
+    assert!(!retargeted.contains("\"class\":\"linked\""));
+    assert_eq!(fs::read(other).unwrap(), b"an unrelated ordinary file");
+}
+
+#[test]
 fn explicit_share_selection_never_falls_back_to_every_link() {
     let h = home("narrow-unlink");
     let src = home("narrow-unlink-source");

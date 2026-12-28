@@ -462,7 +462,15 @@ fn corrupt_store_is_backed_up() {
         std::fs::read_to_string(&backup).unwrap(),
         "{ this is not json"
     );
-    assert_eq!(corrupt_backups(&base), vec![backup]);
+    // Recovery operates under the canonical store lease. On Windows the
+    // temp path can use an 8.3 alias while the receipt uses a verbatim path.
+    // Compare actual backup identity without dropping the one-file assertion.
+    let written = corrupt_backups(&base);
+    assert_eq!(written.len(), 1);
+    assert_eq!(
+        std::fs::canonicalize(&written[0]).unwrap(),
+        std::fs::canonicalize(&backup).unwrap()
+    );
     assert!(!base.join("profiles.json").exists());
     // A second corruption keeps the first backup.
     std::fs::write(base.join("profiles.json"), "{ broken again").unwrap();
