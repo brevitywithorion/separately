@@ -129,6 +129,98 @@ fn diff_classifies_without_leaking_contents() {
 }
 
 #[test]
+fn explicit_share_selection_never_falls_back_to_every_link() {
+    let h = home("narrow-unlink");
+    let src = home("narrow-unlink-source");
+    let linked = |name| h.join("profiles/cursor/work/data").join(name);
+    let first = "settings.json";
+    let second = "extensions.json";
+    for (name, text) in [(first, "first source"), (second, "second source")] {
+        fs::write(src.join(name), text).unwrap();
+    }
+    assert_eq!(code(&call(&h, &["add", "cursor", "work"])), 0);
+    let source = src.to_str().unwrap();
+    let all = format!("{first},{second}");
+    assert_eq!(code(&link(&h, "work", &all, source, &[])), 0);
+    let selected = call(
+        &h,
+        &[
+            "unlink",
+            "cursor",
+            "work",
+            "--share=settings.json",
+            "--copy",
+        ],
+    );
+    assert_eq!(
+        code(&selected),
+        0,
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let key = ("cursor".to_owned(), "work".to_owned());
+    let store = separately::load_store(&h).unwrap();
+    assert!(!store[&key].links.contains_key(first));
+    assert!(
+        store[&key].links.contains_key(second),
+        "an explicit single-name selection must not unlink every registered file"
+    );
+    assert_eq!(fs::read_to_string(linked(first)).unwrap(), "first source");
+    assert_eq!(fs::read_to_string(linked(second)).unwrap(), "second source");
+
+    let catalog = fs::read(h.join("profiles.json")).unwrap();
+    let explicit_source = format!("--source={source}");
+    for args in [
+        vec!["unlink", "cursor", "work", "--share"],
+        vec!["unlink", "cursor", "work", "--share=", "--copy"],
+        vec!["unlink", "cursor", "work", "--share", ","],
+        vec!["unlink", "cursor", "work", "--shrae", second],
+        vec![
+            "unlink", "cursor", "work", "--share", second, "--share", first,
+        ],
+        vec!["unlink", "cursor", "work", "--copy=false"],
+        vec!["link", "cursor", "work", "--share="],
+        vec!["link", "cursor", "work", "--share", second, "--source"],
+    ] {
+        let result = call(&h, &args);
+        assert_eq!(
+            code(&result),
+            12,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(h.join("profiles.json")).unwrap(), catalog);
+        assert_eq!(fs::read_to_string(linked(second)).unwrap(), "second source");
+    }
+    let relinked = call(
+        &h,
+        &[
+            "link",
+            "cursor",
+            "work",
+            "--share=settings.json",
+            &explicit_source,
+            "--replace",
+        ],
+    );
+    assert_eq!(
+        code(&relinked),
+        0,
+        "{}",
+        String::from_utf8_lossy(&relinked.stderr)
+    );
+    fs::write(src.join(first), "linked again").unwrap();
+    assert_eq!(fs::read_to_string(linked(first)).unwrap(), "linked again");
+    // Deliberately omitting --share retains the documented all-links action.
+    assert_eq!(code(&call(&h, &["unlink", "cursor", "work"])), 0);
+    assert!(separately::load_store(&h).unwrap()[&key].links.is_empty());
+    assert_eq!(
+        fs::read_to_string(src.join(second)).unwrap(),
+        "second source"
+    );
+}
+
+#[test]
 fn oauth_guardrails_warn_and_acknowledge() {
     let h = home("oauth");
     assert_eq!(code(&call(&h, &["add", "cursor", "oauth"])), 0);

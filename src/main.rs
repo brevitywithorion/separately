@@ -47,13 +47,91 @@ fn run(r: Result<String, Failure>) {
     }
 }
 
-fn share_list(args: &[String]) -> Vec<String> {
-    value(args, "--share")
-        .unwrap_or_default()
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
+struct EditOptions<'a> {
+    command: &'static str,
+    supplied: std::collections::BTreeMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> EditOptions<'a> {
+    fn parse(
+        command: &'static str,
+        args: &'a [String],
+        flags: &[&str],
+        values: &[&str],
+    ) -> Result<Self, Failure> {
+        let mut options = Self {
+            command,
+            supplied: std::collections::BTreeMap::new(),
+        };
+        let mut cursor = args.iter();
+        while let Some(arg) = cursor.next() {
+            let (name, inline) = match arg.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            if !name.starts_with("--") {
+                return Err(options.invalid("unexpected argument after app and profile".into()));
+            }
+            if options.has(name) {
+                return Err(options.invalid(format!("duplicate option {name:?}")));
+            }
+            let value = if values.contains(&name) {
+                Some(
+                    inline
+                        .or_else(|| {
+                            cursor
+                                .next()
+                                .map(String::as_str)
+                                .filter(|value| !value.starts_with("--"))
+                        })
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| options.invalid(format!("{name} requires a value")))?,
+                )
+            } else if flags.contains(&name) {
+                if inline.is_some() {
+                    return Err(options.invalid(format!("{name} does not take a value")));
+                }
+                None
+            } else {
+                return Err(options.invalid(format!("unknown option {name:?}")));
+            };
+            options.supplied.insert(name, value);
+        }
+        Ok(options)
+    }
+
+    fn invalid(&self, message: String) -> Failure {
+        Failure::InvalidInput {
+            field: format!("{} options", self.command),
+            line: 0,
+            message,
+        }
+    }
+
+    fn has(&self, option: &str) -> bool {
+        self.supplied.contains_key(option)
+    }
+
+    fn get(&self, option: &str) -> Option<&'a str> {
+        self.supplied.get(option).copied().flatten()
+    }
+
+    fn shares(&self) -> Result<Vec<String>, Failure> {
+        let Some(value) = self.get("--share") else {
+            // The existing core defaults are intentional only when no
+            // selection was supplied at all.
+            return Ok(Vec::new());
+        };
+        value
+            .split(',')
+            .map(|name| {
+                if name.trim().is_empty() {
+                    return Err(self.invalid("--share requires non-empty paths".into()));
+                }
+                Ok(name.to_owned())
+            })
+            .collect()
+    }
 }
 
 fn done(r: Result<(), Failure>) {
@@ -268,14 +346,18 @@ fn main() {
             }
             exit(report.code);
         }
-        Some("add") if args.len() >= 3 => run(add_profile(
-            &base,
-            &args[1],
-            &args[2],
-            value(&args, "--badge").as_deref(),
-            value(&args, "--proxy").as_deref(),
-        )
-        .map(|d| format!("created {} (launcher + icon in {})", args[2], d.display()))),
+        Some("add") if args.len() >= 3 => {
+            let options = EditOptions::parse("add", &args[3..], &[], &["--badge", "--proxy"])
+                .unwrap_or_else(|f| fail(f));
+            run(add_profile(
+                &base,
+                &args[1],
+                &args[2],
+                options.get("--badge"),
+                options.get("--proxy"),
+            )
+            .map(|d| format!("created {} (launcher + icon in {})", args[2], d.display())));
+        }
         Some("plan") if args.len() >= 3 => {
             let options = parse_launch_options(&args[3..], true, &args[1], &args[2])
                 .unwrap_or_else(|f| fail(f));
@@ -283,23 +365,31 @@ fn main() {
             done(print_plan(&base, &recipe, &args[2], &options));
         }
         Some("remove") if args.len() >= 3 => {
+            let options = EditOptions::parse("remove", &args[3..], &["--purge"], &[])
+                .unwrap_or_else(|f| fail(f));
             run(
-                remove_profile(&base, &args[1], &args[2], flag(&args, "--purge"))
+                remove_profile(&base, &args[1], &args[2], options.has("--purge"))
                     .map(|_| "removed".into()),
-            )
+            );
         }
         Some("wrapper-refresh") if args.len() == 3 => {
             run(refresh_profile_launcher(&base, &args[1], &args[2])
                 .map(|wrapper| format!("refreshed wrapper: {}", wrapper.display())))
         }
         Some("link") if args.len() >= 3 => {
-            let names = share_list(&args);
-            let source = value(&args, "--source").map(PathBuf::from);
+            let options = EditOptions::parse(
+                "link",
+                &args[3..],
+                &["--replace", "--unsafe-allow-auth"],
+                &["--share", "--source"],
+            )
+            .unwrap_or_else(|f| fail(f));
+            let names = options.shares().unwrap_or_else(|f| fail(f));
             let opts = LinkOptions {
                 names: &names,
-                source: source.as_deref(),
-                replace: flag(&args, "--replace"),
-                unsafe_allow_auth: flag(&args, "--unsafe-allow-auth"),
+                source: options.get("--source").map(Path::new),
+                replace: options.has("--replace"),
+                unsafe_allow_auth: options.has("--unsafe-allow-auth"),
             };
             run(
                 link_profile(&base, &args[1], &args[2], &opts).map(|(names, hard)| {
@@ -312,9 +402,11 @@ fn main() {
             );
         }
         Some("unlink") if args.len() >= 3 => {
-            let names = share_list(&args);
+            let options = EditOptions::parse("unlink", &args[3..], &["--copy"], &["--share"])
+                .unwrap_or_else(|f| fail(f));
+            let names = options.shares().unwrap_or_else(|f| fail(f));
             run(
-                unlink_profile(&base, &args[1], &args[2], &names, flag(&args, "--copy"))
+                unlink_profile(&base, &args[1], &args[2], &names, options.has("--copy"))
                     .map(|done| format!("unlinked {}", done.join(", "))),
             );
         }
@@ -548,6 +640,7 @@ fn main() {
             }
         }
         Some("ack-oauth") if args.len() >= 3 => {
+            EditOptions::parse("ack-oauth", &args[3..], &[], &[]).unwrap_or_else(|f| fail(f));
             run(ack_oauth(&base, &args[1], &args[2]).map(|_| "oauth acknowledged".into()));
         }
         Some("run") if args.len() >= 3 => {

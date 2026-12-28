@@ -58,6 +58,12 @@ impl Failure {
   reject unknown or repeated options and missing `--binary-path` values
   with `12 INVALID_INPUT`. A misspelled `--sandbox` cannot fall back to a
   regular launch. `run --json` requires `--dry-run`.
+- **Reject ambiguous profile edits before changing data.** `add`, `remove`,
+  `link`, `unlink`, and `ack-oauth` reject unknown, repeated, or incomplete
+  options with `12 INVALID_INPUT`. Accept both `--share path` and
+  `--share=path`. Only omitting `--share` acts on the default share set
+  (`link`) or all registered links (`unlink`); an empty selection never
+  broadens an edit.
 - **Launch the selected installation.** An explicit relative `--binary-path`
   is resolved against the caller's working directory, not searched on
   `PATH` again. A preview shows the same absolute override without requiring

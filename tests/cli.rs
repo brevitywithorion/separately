@@ -68,6 +68,60 @@ fn wrapper_refresh_is_unsupported_on_windows_and_does_not_create_a_store() {
 }
 
 #[test]
+fn malformed_profile_edits_leave_catalog_and_data_unchanged() {
+    let h = home("data-edit-options");
+    assert_eq!(code(&call(&h, &["add", "cursor", "work"])), 0);
+    let profile = h.join("profiles/cursor/work");
+    let marker = profile.join("data/keep-until-explicit-purge.txt");
+    std::fs::write(&marker, "private fixture data").unwrap();
+    let catalog = std::fs::read(h.join("profiles.json")).unwrap();
+    for args in [
+        vec!["remove", "cursor", "work", "--purge", "--retain-data"],
+        vec!["remove", "cursor", "work", "--purgee"],
+        vec!["remove", "cursor", "work", "--purge=false"],
+        vec!["remove", "cursor", "work", "--purge", "--purge"],
+        vec!["remove", "cursor", "work", "unexpected"],
+        vec!["add", "cursor", "new", "--proxy"],
+        vec!["add", "cursor", "new", "--proyx", "http://127.0.0.1:8810"],
+        vec!["add", "cursor", "new", "--proxy=", "--badge", "#005588"],
+        vec!["ack-oauth", "cursor", "work", "--wrong-target"],
+    ] {
+        let result = call(&h, &args);
+        let bytes = std::fs::read(&marker).ok();
+        assert_eq!(
+            code(&result),
+            12,
+            "{args:?}: {}; data retained: {}",
+            stderr(&result),
+            bytes.is_some()
+        );
+        assert_eq!(bytes.as_deref(), Some(b"private fixture data".as_slice()));
+        assert_eq!(std::fs::read(h.join("profiles.json")).unwrap(), catalog);
+        assert!(!h.join("profiles/cursor/new").exists());
+    }
+    let add = call(
+        &h,
+        &[
+            "add",
+            "cursor",
+            "new",
+            "--proxy=http://127.0.0.1:8810",
+            "--badge=#005588",
+        ],
+    );
+    assert_eq!(code(&add), 0, "{}", stderr(&add));
+    let catalog = separately::load_store(&h).unwrap();
+    assert_eq!(
+        catalog[&("cursor".into(), "new".into())].proxy.as_deref(),
+        Some("http://127.0.0.1:8810")
+    );
+    let purge = call(&h, &["remove", "cursor", "work", "--purge"]);
+    assert_eq!(code(&purge), 0, "{}", stderr(&purge));
+    assert!(!profile.exists());
+    assert!(h.join("profiles/cursor/new").is_dir());
+}
+
+#[test]
 fn concurrent_native_cli_writers_keep_all_catalog_updates() {
     let base = home("parallel-catalog");
     let add = (0..8)
